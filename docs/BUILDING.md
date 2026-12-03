@@ -59,14 +59,19 @@ Plain cargo works too: `cargo build --release -p omsi-app` builds `target/releas
 
 ## Icons
 
-The application icon is made from the logos in `assets/logos`:
-`assets/icons/app/voyomsi.svg` (Windows/Linux) and `voyomsi-macos.svg` (macOS, with the
-standard margin). `voyomsi.ico` is embedded into the Windows executables at build time
-(`build.rs`, `winresource`), `voyomsi.icns` goes into the macOS bundle, and
-`voyomsi-256.png` is the window icon on Windows and Linux. To regenerate them after changing
-the SVGs (needs `cargo install resvg`):
+The logo (an orange italic V with three speed lines) is defined once in
+`scripts/make-logo.py`, which writes every logo SVG: `assets/icons/app/voyomsi.svg`
+(Windows/Linux), `voyomsi-macos.svg` (macOS, with the standard margin), `voyomsi-ios.svg`
+(full bleed), the launcher's `logo.svg`, the bare mark `assets/logos/voyomsi-mark.svg` and the
+four `voyomsi-wordmark-*.svg`. `scripts/make-icons.sh` then renders the rest from them:
+`voyomsi.ico` is embedded into the Windows executables at build time (`build.rs`,
+`winresource`), `voyomsi.icns` goes into the macOS bundle, `voyomsi-256.png` is the window
+icon on Windows and Linux, plus the Android launcher icons, the Apple asset catalog's
+`AppIcon` and `AppLogo`, the Discord logo and the installer pictures. To regenerate them
+(needs `cargo install resvg` and Python 3 with Pillow and fontTools):
 
 ```sh
+python3 scripts/make-logo.py
 scripts/make-icons.sh
 ```
 

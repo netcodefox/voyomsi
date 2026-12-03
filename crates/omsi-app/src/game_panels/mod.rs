@@ -16,6 +16,7 @@ mod move_here;
 pub(crate) use dest_form::open as open_dest_form;
 pub(crate) use move_here::ask as ask_move;
 pub(crate) mod quick_menu;
+pub(crate) mod tablet;
 pub(crate) mod trip_summary;
 pub(crate) mod view_editor;
 #[cfg(test)]
@@ -38,6 +39,8 @@ pub(crate) struct GamePanels {
     pub(crate) trip: Option<trip_summary::TripPanel>,
     pub(crate) dest: Option<dest_form::DestForm>,
     pub(crate) view: Option<view_editor::ViewEditor>,
+    /// Pairing a tablet (`omsi_telemetry`).
+    pub(crate) tablet: Option<tablet::TabletPanel>,
     /// Where the map camera's click asks to move the bus to.
     pub(crate) move_to: Option<glam::DVec3>,
 }
@@ -45,7 +48,7 @@ pub(crate) struct GamePanels {
 impl GamePanels {
     /// Whether any panel is open.
     pub(crate) fn any(&self) -> bool {
-        self.quick.is_some() || self.trip.is_some() || self.dest.is_some() || self.view.is_some() || self.move_to.is_some()
+        self.quick.is_some() || self.trip.is_some() || self.dest.is_some() || self.view.is_some() || self.tablet.is_some() || self.move_to.is_some()
     }
 
     /// Whether the panels have the mouse.
@@ -124,6 +127,7 @@ impl crate::App {
                 "dest" => dest_form::click(self, el),
                 "view" => view_editor::click(self, el),
                 "move" => move_here::click(self, el),
+                "tablet" => tablet::click(self, el),
                 _ => {}
             }
         }
@@ -155,6 +159,7 @@ impl crate::App {
             ("dest", self.menus.game_panels.dest.as_ref().map(|d| d.panel())),
             ("quick", self.menus.game_panels.quick.as_ref().map(|q| q.panel(self))),
             ("move", self.menus.game_panels.move_to.map(move_here::panel)),
+            ("tablet", self.menus.game_panels.tablet.as_ref().map(|t| t.panel(self))),
         ];
         let gp = &mut self.menus.game_panels;
         for (id, p) in panels {

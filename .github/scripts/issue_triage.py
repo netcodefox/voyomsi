@@ -138,8 +138,9 @@ def milestone_number(n: int) -> int | None:
 
 def first_line(body: str) -> str:
     """`VoyOMSI 0.1.1324 on android` from a crash report: its version and system."""
-    line = (body or "").strip().splitlines()[0] if (body or "").strip() else ""
-    return line if line.startswith("VoyOMSI ") else ""
+    line = (body or "").strip().splitlines()[0].strip() if (body or "").strip() else ""
+    # only that shape: the line is repeated on another issue, so no mentions, links or markup
+    return line if re.fullmatch(r"VoyOMSI [\w.+-]{1,40} on [\w-]{1,20}", line) else ""
 
 
 def main() -> None:

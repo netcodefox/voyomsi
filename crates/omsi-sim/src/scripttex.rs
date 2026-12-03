@@ -31,7 +31,10 @@ pub struct ScriptTexture {
 
 impl ScriptTexture {
     pub fn new(width: i32, height: i32) -> ScriptTexture {
-        let (w, h) = (width.max(1) as u32, height.max(1) as u32);
+        // (the model's own limit again, for any other caller: the pixel count stays far
+        // inside u32)
+        let side = |v: i32| v.clamp(1, omsi_model::MAX_TEXTURE_SIDE) as u32;
+        let (w, h) = (side(width), side(height));
         ScriptTexture {
             width: w,
             height: h,
@@ -229,17 +232,13 @@ impl ScriptTexture {
                 cx += atlas.font.gap.max(1) + spacing;
                 continue;
             };
-            let gw = (g.x1 - g.x0).max(0);
-            for gy in 0..glyph_h {
+            let gw = g.x1.saturating_sub(g.x0).max(0);
+            // (only what lies inside both the font's bitmap and this texture: a font file's
+            // sizes of two billion pixels were walked through one by one)
+            for gy in omsi_content::font::overlap(glyph_h, g.y, atlas.height, y, self.height) {
                 let sy = g.y + gy;
-                if sy < 0 || sy >= atlas.height as i32 {
-                    continue;
-                }
-                for gx in 0..gw {
+                for gx in omsi_content::font::overlap(gw, g.x0, atlas.width, cx, self.width) {
                     let sx = g.x0 + gx;
-                    if sx < 0 || sx >= atlas.width as i32 {
-                        continue;
-                    }
                     let si = ((sy as u32 * atlas.width + sx as u32) * 4) as usize;
                     let cov = atlas.alpha[si];
                     if cov == 0 && transparent {
@@ -249,7 +248,7 @@ impl ScriptTexture {
                     self.put(cx + gx, y + gy, [rgb[0], rgb[1], rgb[2], cov]);
                 }
             }
-            cx += gw + atlas.font.gap + spacing;
+            cx = cx.saturating_add(gw).saturating_add(atlas.font.gap).saturating_add(spacing);
         }
     }
 

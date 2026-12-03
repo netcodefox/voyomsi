@@ -10,7 +10,11 @@ mod timetable;
 mod updates;
 mod versions;
 
-pub use versions::installing;
+/// Whether an install is under way (the Versions page's or the launcher's own update): the
+/// window must not close and the program must not end in the middle of it.
+pub fn installing() -> bool {
+    versions::installing() || updates::installing()
+}
 
 use omsi_launcher_lib as core;
 use serde_json::{json, Value};
@@ -256,6 +260,9 @@ fn profile_delete(name: String) -> Answer {
 
 /// The driver the next duty is driven by.
 fn profile_select(name: String) -> Answer {
+    if !name.trim().is_empty() && !core::plain_profile_name(&name) {
+        return Err(err(anyhow::anyhow!("the name must be a plain file name")));
+    }
     let mut c = core::load_config();
     c.profile = name;
     core::save_config(&c).map_err(err)?;

@@ -317,8 +317,10 @@ fn patchwork(def: &Spline, curve: &SplineCurve, stations: &mut usize) -> Option<
     if !(seg > 0.0) {
         return None;
     }
-    let stretches = ((curve.length / seg).max(0.0).min(1e6) as usize) + 1;
     let cap = station_cap(def);
+    // (no more stretches than stations: a segment of a micrometre made a million of them,
+    // each a station, past the cap)
+    let stretches = (((curve.length / seg).max(0.0).min(1e6) as usize) + 1).min(cap.max(1));
     let mut count = (*stations).min(cap);
     let mut per = count / stretches + 1;
     count = stretches * per;

@@ -488,27 +488,60 @@ pub fn serve(port: u16, key: Arc<omsi_net::hostkey::HostKey>, args: &ModSource) 
         .spawn(move || {
             // (one thread per connection, so only so many at once)
             let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // and only so many from one address (the web gateway's players come from this
+            // machine: the gateway limits them by their own addresses)
+            let per_ip: Arc<Mutex<HashMap<std::net::IpAddr, usize>>> = Arc::default();
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
+                let ip = stream.peer_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_loopback());
+                if let Some(ip) = ip {
+                    let mut held = per_ip.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = held.entry(ip).or_default();
+                    if *n >= MAX_PER_SOURCE {
+                        drop(held);
+                        let mut s = stream;
+                        let _ = s.write_all(b"ERR busy\n");
+                        continue;
+                    }
+                    *n += 1;
+                }
+                let release = {
+                    let per_ip = per_ip.clone();
+                    move || {
+                        if let Some(ip) = ip {
+                            let mut held = per_ip.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(n) = held.get_mut(&ip) {
+                                *n -= 1;
+                                if *n == 0 {
+                                    held.remove(&ip);
+                                }
+                            }
+                        }
+                    }
+                };
                 if open.load(std::sync::atomic::Ordering::Relaxed) >= MAX_CONNECTIONS {
                     log::info!("LAN mods: {MAX_CONNECTIONS} connections open already; one more told to come back");
                     // (said, not just closed: the player's game asks again in a moment instead
                     // of taking the bus for one not to be had)
                     let mut s = stream;
                     let _ = s.write_all(b"ERR busy\n");
+                    release();
                     continue;
                 }
                 open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let (ready, held, key) = (ready.clone(), open.clone(), key.clone());
+                let release_unspawned = release.clone();
                 let spawned = std::thread::Builder::new().name("lan-mods-conn".into()).spawn(move || {
                     let peer = stream.peer_addr().ok();
                     if let Err(e) = handle(stream, &key, &ready) {
                         log::info!("LAN mods: connection from {peer:?} ended: {e}");
                     }
                     held.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    release();
                 });
                 if spawned.is_err() {
                     open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    release_unspawned();
                 }
             }
         })
@@ -521,6 +554,9 @@ pub fn serve(port: u16, key: Arc<omsi_net::hostkey::HostKey>, args: &ModSource) 
 /// player sends it and fetches theirs - about 90 at once, where 50 sent half of them away.
 /// As many as the web gateway carries (`omsi_net::ws`), whose mod streams all end here.
 const MAX_CONNECTIONS: usize = 160;
+/// Connections one address keeps open at once: a player fetches and sends over several (four
+/// for a bus, and its own bus besides), and players behind one router share an address.
+const MAX_PER_SOURCE: usize = 32;
 
 /// What an attempt that broke off on the way says (the system's own words follow, in the
 /// player's language): asked again in a moment, never given up.
@@ -873,8 +909,12 @@ fn fetch_with(root: &Path, map: &mut String, host: SocketAddr, session: u64, pro
     if len > 256 << 20 {
         return Err("the list is too large".into());
     }
-    let mut body = vec![0u8; len as usize];
-    input.read_exact(&mut body).map_err(|e| e.to_string())?;
+    // (read as it comes, not held at the size the host claims before anything came)
+    let mut body = Vec::with_capacity(len.min(1 << 20) as usize);
+    (&mut input).take(len).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    if body.len() as u64 != len {
+        return Err("the list ended early".into());
+    }
     let manifest: Manifest = serde_json::from_slice(&body).map_err(|e| format!("bad list: {e}"))?;
     if manifest.entries.len() > MAX_FILES {
         return Err(format!("{} files are too many", manifest.entries.len()));

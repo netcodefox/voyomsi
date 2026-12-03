@@ -17,6 +17,7 @@ mod auto_announce;
 mod player_list;
 mod voice_chat;
 mod voyspeak;
+mod tablet_link;
 use omsi_scene::check;
 use omsi_platform::discord;
 #[cfg(steam)]
@@ -875,6 +876,8 @@ fn assemble_app(args: Args, settings: settings::Settings) -> App {
             update_watch,
             presence,
             plugins: None,
+            telemetry: None,
+            telemetry_error: None,
         },
         net: NetState::default(),
         service_msg: clock_note.map(|m| (m, 10.0)),

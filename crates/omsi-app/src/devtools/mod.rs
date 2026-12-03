@@ -517,7 +517,8 @@ fn open_file(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(path).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn();
+    // (explorer, not `cmd /C start`: cmd would split a path at a `&`, `|` or `^`)
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     #[cfg(any(target_os = "android", target_os = "ios"))]

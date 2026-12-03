@@ -185,7 +185,7 @@ impl Interp {
     }
 
     pub(crate) fn run(&mut self, src: &str) -> Result<(), String> {
-        let prog = Parser { t: lex(src)?, i: 0 }.program()?;
+        let prog = Parser { t: lex(src)?, i: 0, depth: 0 }.program()?;
         self.steps = 0;
         let env = self.global.clone();
         self.exec_block(&prog, &env).map(|_| ())
@@ -425,7 +425,7 @@ impl Interp {
         match op {
             "+" => {
                 if matches!(l, Val::Str(_)) || matches!(r, Val::Str(_)) {
-                    Val::Str(format!("{}{}", to_str(&l), to_str(&r)))
+                    Val::Str(capped(format!("{}{}", to_str(&l), to_str(&r))))
                 } else {
                     Val::Num(to_num(&l) + to_num(&r))
                 }
@@ -601,7 +601,10 @@ impl Interp {
                     "endsWith" => Some(Val::Bool(s.ends_with(&arg_s(0)))),
                     "indexOf" => Some(Val::Num(s.find(&arg_s(0)).map_or(-1.0, |b| s[..b].chars().count() as f64))),
                     "charAt" => Some(Val::Str(chars.get(arg_n(0).unwrap_or(0.0) as usize).map(|c| c.to_string()).unwrap_or_default())),
-                    "repeat" => Some(Val::Str(s.repeat(arg_n(0).unwrap_or(0.0).clamp(0.0, 1000.0) as usize))),
+                    "repeat" => {
+                        let n = arg_n(0).unwrap_or(0.0).clamp(0.0, 1000.0) as usize;
+                        Some(Val::Str(s.repeat(n.min(MAX_STR / s.len().max(1)))))
+                    }
                     "replace" => Some(Val::Str(s.replacen(&arg_s(0), &arg_s(1), 1))),
                     "split" => {
                         let sep = arg_s(0);
@@ -620,7 +623,7 @@ impl Interp {
                         Some(Val::Str(if a < b { chars[a..b].iter().collect() } else { String::new() }))
                     }
                     "padStart" | "padEnd" => {
-                        let want = arg_n(0).unwrap_or(0.0).max(0.0) as usize;
+                        let want = (arg_n(0).unwrap_or(0.0).max(0.0) as usize).min(MAX_STR);
                         let pad = if args.len() > 1 { arg_s(1) } else { " ".into() };
                         let mut fill = String::new();
                         if !pad.is_empty() {
@@ -989,4 +992,20 @@ fn describe_expr(e: &Expr) -> String {
         Expr::Call(c, _) => format!("{}(...)", describe_expr(c)),
         _ => "<expr>".into(),
     }
+}
+
+/// The longest string a page's script makes (a page's texts are a few hundred characters):
+/// doubling a string or padding it to 1e12 characters took all the memory there was.
+const MAX_STR: usize = 1 << 20;
+
+/// `s` cut to `MAX_STR` bytes (at a character's start).
+fn capped(mut s: String) -> String {
+    if s.len() > MAX_STR {
+        let mut end = MAX_STR;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+    s
 }

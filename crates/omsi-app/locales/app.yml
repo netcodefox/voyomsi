@@ -70877,3 +70877,93 @@ _version: 2
   de: "Sprache: Dein VoySpeak-Mikrofon ist stummgeschaltet"
   es: "Voz: tu micrófono de VoySpeak está silenciado"
   fr: "Voix : ton micro VoySpeak est coupé"
+
+"Ticket printer and IBIS on a tablet":
+  de: "Fahrscheindrucker und IBIS auf dem Tablet"
+  es: "Impresora de billetes e IBIS en una tableta"
+  fr: "Imprimante à billets et IBIS sur une tablette"
+
+"A tablet in the same Wi-Fi shows the bus's ticket printer and IBIS live, and its taps press their keys":
+  de: "Ein Tablet im selben WLAN zeigt Fahrscheindrucker und IBIS des Busses live, und ein Tipp drückt ihre Tasten"
+  es: "Una tableta en la misma wifi muestra en directo la impresora de billetes y el IBIS del autobús, y al tocarla se pulsan sus teclas"
+  fr: "Une tablette sur le même Wi-Fi montre en direct l'imprimante à billets et l'IBIS du bus, et un appui presse leurs touches"
+
+"Pair a tablet":
+  de: "Tablet koppeln"
+  es: "Vincular una tableta"
+  fr: "Associer une tablette"
+
+"Pair":
+  de: "Koppeln"
+  es: "Vincular"
+  fr: "Associer"
+
+"The address to open on the tablet, its code and a QR code":
+  de: "Die Adresse für das Tablet, sein Code und ein QR-Code"
+  es: "La dirección que abrir en la tableta, su código y un código QR"
+  fr: "L'adresse à ouvrir sur la tablette, son code et un code QR"
+
+"Switch on \"Ticket printer and IBIS on a tablet\" in the options first.":
+  de: "Schalte zuerst „Fahrscheindrucker und IBIS auf dem Tablet“ in den Optionen ein."
+  es: "Activa primero «Impresora de billetes e IBIS en una tableta» en las opciones."
+  fr: "Active d'abord « Imprimante à billets et IBIS sur une tablette » dans les options."
+
+"The game could not open its port for the tablet. Another program may be using it.":
+  de: "Das Spiel konnte seinen Port für das Tablet nicht öffnen. Vielleicht belegt ihn ein anderes Programm."
+  es: "El juego no pudo abrir su puerto para la tableta. Puede que otro programa lo esté usando."
+  fr: "Le jeu n'a pas pu ouvrir son port pour la tablette. Un autre programme l'utilise peut-être."
+
+"The tablet's connection could not be opened":
+  de: "Die Verbindung für das Tablet konnte nicht geöffnet werden"
+  es: "No se pudo abrir la conexión para la tableta"
+  fr: "La connexion pour la tablette n'a pas pu être ouverte"
+
+"Connect the tablet to the same Wi-Fi as this computer. Then scan the QR code, or open the address and type the code.":
+  de: "Verbinde das Tablet mit demselben WLAN wie diesen Computer. Scanne dann den QR-Code oder öffne die Adresse und tippe den Code ein."
+  es: "Conecta la tableta a la misma wifi que este ordenador. Luego escanea el código QR, o abre la dirección e introduce el código."
+  fr: "Connecte la tablette au même Wi-Fi que cet ordinateur. Puis scanne le code QR, ou ouvre l'adresse et tape le code."
+
+"Code":
+  de: "Code"
+  es: "Código"
+  fr: "Code"
+
+"Good for {} more minutes, and for one tablet":
+  de: "Noch {} Minuten gültig, für ein Tablet"
+  es: "Válido {} minutos más, para una tableta"
+  fr: "Valable encore {} minutes, pour une tablette"
+
+"ticket printer":
+  de: "Fahrscheindrucker"
+  es: "impresora de billetes"
+  fr: "imprimante à billets"
+
+"This bus has no ticket printer or IBIS the tablet can show":
+  de: "Dieser Bus hat keinen Fahrscheindrucker und kein IBIS, die das Tablet zeigen kann"
+  es: "Este autobús no tiene impresora de billetes ni IBIS que la tableta pueda mostrar"
+  fr: "Ce bus n'a ni imprimante à billets ni IBIS que la tablette puisse afficher"
+
+"In this bus":
+  de: "In diesem Bus"
+  es: "En este autobús"
+  fr: "Dans ce bus"
+
+"Connected now":
+  de: "Jetzt verbunden"
+  es: "Conectadas ahora"
+  fr: "Connectées"
+
+"Paired":
+  de: "Gekoppelt"
+  es: "Vinculadas"
+  fr: "Associées"
+
+"Remove all tablets":
+  de: "Alle Tablets entfernen"
+  es: "Quitar todas las tabletas"
+  fr: "Retirer toutes les tablettes"
+
+"Only devices in your home network can connect, and only once paired. A removed tablet is cut off at once.":
+  de: "Nur Geräte in deinem Heimnetz können sich verbinden, und erst nach dem Koppeln. Ein entferntes Tablet wird sofort getrennt."
+  es: "Solo los dispositivos de tu red doméstica pueden conectarse, y solo tras vincularlos. Una tableta quitada se desconecta al instante."
+  fr: "Seuls les appareils de ton réseau domestique peuvent se connecter, et seulement une fois associés. Une tablette retirée est coupée aussitôt."

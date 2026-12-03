@@ -459,6 +459,7 @@ pub(super) fn toggle_now(app: &App, id: &str) -> Option<bool> {
         "voice_all_off" => s.voice_all_off,
         "voice_talker_list" => s.voice_talker_list,
         "voyspeak" => s.voyspeak,
+        "telemetry" => s.telemetry,
         _ => return None,
     })
 }
@@ -868,6 +869,10 @@ fn toggle_set_graphics_and_controls(app: &mut App, id: &str, on: bool, bit: Stri
         "voyspeak" => {
             app.settings.voyspeak = on;
             Some(("voyspeak", bit))
+        }
+        "telemetry" => {
+            app.settings.telemetry = on;
+            Some(("telemetry", bit))
         }
         _ => None,
     }

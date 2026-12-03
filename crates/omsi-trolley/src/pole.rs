@@ -356,17 +356,17 @@ impl Pole {
                 PoleMode::OnWire if !auto => {
                     self.dewire(DewireCause::Rope, amps, out, pole);
                     self.mode = PoleMode::Hand;
-                    self.hand = Hand { held: 0.0, phase: [self.rand() * 6.28, self.rand() * 6.28, self.rand() * 6.28, self.rand() * 6.28] };
+                    self.hand = Hand { held: 0.0, phase: [self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU] };
                 }
                 PoleMode::Down => {
                     self.mode = PoleMode::Hand;
-                    self.hand = Hand { held: 0.0, phase: [self.rand() * 6.28, self.rand() * 6.28, self.rand() * 6.28, self.rand() * 6.28] };
+                    self.hand = Hand { held: 0.0, phase: [self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU] };
                     out.push(PoleEvent { pole, kind: PoleEventKind::Released, pos: self.tip, amps: 0.0 });
                     let _ = auto;
                 }
                 PoleMode::Lowering | PoleMode::Free => {
                     self.mode = PoleMode::Hand;
-                    self.hand = Hand { held: 0.0, phase: [self.rand() * 6.28, self.rand() * 6.28, self.rand() * 6.28, self.rand() * 6.28] };
+                    self.hand = Hand { held: 0.0, phase: [self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU, self.rand() * std::f64::consts::TAU] };
                 }
                 _ => {}
             },

@@ -37,6 +37,9 @@ impl App {
             }
         }
 
+        // the ticket printer and IBIS on a paired tablet
+        self.frame_telemetry(dt);
+
         // Steam's callbacks (rich presence)
         #[cfg(steam)]
         if let Some(steam) = self.integrations.steam.as_ref() {
