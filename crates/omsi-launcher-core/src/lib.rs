@@ -2146,6 +2146,8 @@ pub fn settings_from_text_on(text: Option<&str>, phone: bool) -> Value {
     v["voice_enabled"] = json!(false);
     // voice through VoySpeak's VoyOMSI plugin, in a session whose host names a server for it
     v["voyspeak"] = json!(true);
+    // the ticket printer and IBIS on a tablet (the game's telemetry server): off until switched on
+    v["telemetry"] = json!(false);
     v["voice_mode"] = json!("ptt");
     v["voice_mic_gain"] = json!(1.0);
     v["voice_threshold_db"] = json!(-45);
@@ -2270,7 +2272,7 @@ pub fn settings_from_text_on(text: Option<&str>, phone: bool) -> Value {
             "voice_volume" | "voice_volume_nearby" | "voice_volume_radio" => v[&k] = json!(val.parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 2.0)).unwrap_or(1.0)),
             "voice_threshold_db" => v[&k] = json!(val.parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(-80.0, -10.0).round() as i64).unwrap_or(-45)),
             "voice_range" => v[&k] = json!(val.parse::<f64>().ok().filter(|x| x.is_finite()).map(|x| x.clamp(5.0, 1000.0).round() as i64).unwrap_or(75)),
-            "voice_enabled" | "voice_talker_list" | "voice_all_off" | "voyspeak" => v[&k] = json!(b(val)),
+            "voice_enabled" | "voice_talker_list" | "voice_all_off" | "voyspeak" | "telemetry" => v[&k] = json!(b(val)),
             // (1.0.1 named it after GreenTeaSpeak)
             "greenteaspeak" => v["voyspeak"] = json!(b(val)),
             "resolution" | "window_size" => v["resolution"] = json!(resolution_text(val)),
@@ -2693,6 +2695,8 @@ pub fn settings_to_text(v: &Value, old: Option<&str>) -> String {
         ));
         text.push_str(&format!("voyspeak={}\n", b("voyspeak", true)));
     }
+    // (kept: without it every save of the launcher switched the tablet off again)
+    text.push_str(&format!("telemetry={}\n", b("telemetry", false)));
     text.push_str(&format!("mouse_pedals={}\n", b("mouse_pedals", true)));
     text.push_str(&format!("key_pedal_speed={}\n", f("key_pedal_speed", 1.0).clamp(0.25, 2.0)));
     text.push_str(&format!("touch_pedal_length={}\ntouch_pedal_deadzone={}\n", f("touch_pedal_length", 1.0).clamp(0.8, 1.6), f("touch_pedal_deadzone", 0.15).clamp(0.0, 0.4)));

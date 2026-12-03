@@ -26,3 +26,13 @@
         assert_eq!(saved.lines().filter(|s| s.starts_with("photo_mode=")).count(), 1);
         assert_eq!(settings_from_text(Some(&saved))["photo_mode"], "advanced");
     }
+
+    #[test]
+    fn the_tablet_telemetry_survives_a_save_of_the_launcher() {
+        assert_eq!(settings_from_text(None)["telemetry"], false);
+        let v = settings_from_text(Some("version=4\ntelemetry=1\n"));
+        assert_eq!(v["telemetry"], true);
+        let saved = settings_to_text(&v, Some("version=4\ntelemetry=1\n"));
+        assert_eq!(saved.lines().filter(|s| s.starts_with("telemetry=")).count(), 1);
+        assert_eq!(settings_from_text(Some(&saved))["telemetry"], true);
+    }
