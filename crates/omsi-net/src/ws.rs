@@ -770,6 +770,9 @@ fn serve(stream: TcpStream, slot: Option<SourceSlot>, target: SocketAddr, info: 
     }
     let mut ws = tungstenite::accept_with_config(stream, Some(datagram_config())).map_err(|e| e.to_string())?;
     let udp = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    // (only the session's datagrams come in: another program on this machine could not put
+    // its own into this player's stream)
+    udp.connect(target).map_err(|e| e.to_string())?;
     udp.set_nonblocking(true).map_err(|e| e.to_string())?;
     // the session sees this player at the socket's 127.0.0.1 address ("joined from
     // 127.0.0.1:<port>"): say who that is, for a server's operator
@@ -779,7 +782,7 @@ fn serve(stream: TcpStream, slot: Option<SourceSlot>, target: SocketAddr, info: 
     });
     ws.get_mut().set_read_timeout(Some(Duration::from_millis(5))).map_err(|e| e.to_string())?;
     connected.fetch_add(1, Ordering::Relaxed);
-    let r = pump(&mut ws, &udp, |u, d| u.send_to(d, target).map(|_| ()), stop);
+    let r = pump(&mut ws, &udp, |u, d| u.send(d).map(|_| ()), stop);
     connected.fetch_sub(1, Ordering::Relaxed);
     r
 }

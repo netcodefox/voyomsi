@@ -42,6 +42,7 @@ members = [
     "crates/omsi-scene",
     "crates/omsi-photo",
     "crates/omsi-mt",
+    "crates/omsi-telemetry",
     "crates/omsi-app",
     "crates/omsi-srcscan",
     "tools/omsi-check",

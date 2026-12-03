@@ -101,6 +101,11 @@ pub(crate) struct Integrations {
     pub(crate) presence: Option<crate::presence::Presence>,
     /// The OMSI plugins (`plugins/*.opl`), loaded with the first frame.
     pub(crate) plugins: Option<omsi_plugin::Plugins>,
+    /// The ticket printer and IBIS on a paired tablet, while the setting `telemetry` is on.
+    pub(crate) telemetry: Option<crate::tablet_link::TabletLink>,
+    /// Why the tablet's server could not start (it is not tried again until the setting is
+    /// switched off and on).
+    pub(crate) telemetry_error: Option<String>,
 }
 
 /// How the frames go and what is measured or scripted about them: the frame rate, the

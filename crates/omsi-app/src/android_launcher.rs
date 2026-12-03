@@ -92,9 +92,12 @@ pub extern "system" fn Java_org_voyomsi_game_LauncherBridge_call<'a>(mut env: JN
     }
     let cmd = take(&mut env, &cmd);
     let args: Value = serde_json::from_str(&take(&mut env, &args)).unwrap_or(Value::Null);
-    let out = match omsi_launcher_api::call(&cmd, &args, &Phone) {
-        Ok(v) => format!("1{v}"),
-        Err(e) => format!("0{e}"),
+    // (caught: a panic cannot leave a JNI function, the whole app would end; iOS's bridge
+    // catches it the same way)
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| omsi_launcher_api::call(&cmd, &args, &Phone))) {
+        Ok(Ok(v)) => format!("1{v}"),
+        Ok(Err(e)) => format!("0{e}"),
+        Err(_) => format!("0the command {cmd} failed"),
     };
     // Setup saved a new installation: out of the gallery now, not at the next start (#1632)
     if cmd == "config_save" && out.starts_with('1') {
@@ -109,9 +112,10 @@ pub extern "system" fn Java_org_voyomsi_game_LauncherBridge_call<'a>(mut env: JN
 pub extern "system" fn Java_org_voyomsi_game_LauncherBridge_bytes<'a>(mut env: JNIEnv<'a>, _class: JClass<'a>, cmd: JString<'a>, args: JString<'a>) -> jbyteArray {
     let cmd = take(&mut env, &cmd);
     let args: Value = serde_json::from_str(&take(&mut env, &args)).unwrap_or(Value::Null);
-    let out = match omsi_launcher_api::call_bytes(&cmd, &args, &Phone) {
-        Ok(b) => [&[1u8][..], &b].concat(),
-        Err(e) => [&[0u8][..], e.as_bytes()].concat(),
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| omsi_launcher_api::call_bytes(&cmd, &args, &Phone))) {
+        Ok(Ok(b)) => [&[1u8][..], &b].concat(),
+        Ok(Err(e)) => [&[0u8][..], e.as_bytes()].concat(),
+        Err(_) => [&[0u8][..], format!("the command {cmd} failed").as_bytes()].concat(),
     };
     env.byte_array_from_slice(&out).map(JByteArray::into_raw).unwrap_or(std::ptr::null_mut())
 }

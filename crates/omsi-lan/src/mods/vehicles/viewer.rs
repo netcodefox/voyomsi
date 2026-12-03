@@ -337,8 +337,12 @@ impl Viewer {
         if len > 256 << 20 {
             return Err("the list is too large".into());
         }
-        let mut body = vec![0u8; len as usize];
-        input.read_exact(&mut body).map_err(|e| e.to_string())?;
+        // (read as it comes, not held at the size the host claims before anything came)
+        let mut body = Vec::with_capacity(len.min(1 << 20) as usize);
+        (&mut input).take(len).read_to_end(&mut body).map_err(|e| e.to_string())?;
+        if body.len() as u64 != len {
+            return Err("the list ended early".into());
+        }
         let m: VehicleManifest = serde_json::from_slice(&body).map_err(|e| format!("bad list: {e}"))?;
         let m = m.validated()?;
         // (the list must be the bus asked for: the host could not pass off another one)

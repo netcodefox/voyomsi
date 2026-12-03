@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#1b1d1f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>VoyOMSI Telemetrie</title>
+<style>
+  :root {
+    --bg: #1b1d1f;
+    --panel: #26292c;
+    --text: #e8e6e1;
+    --muted: #9a9890;
+    --line: #3a3d40;
+    --accent: #e0a526;
+    --case: #b7b8b3;
+    --case-dark: #9fa09b;
+    --bezel: #3b3f44;
+    --lcd: #c9d2bf;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { display: flex; flex-direction: column; min-height: 100%; user-select: none; -webkit-user-select: none; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    padding-top: max(10px, env(safe-area-inset-top)); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; font-weight: 600; margin: 0; white-space: nowrap; }
+  header .bus { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .status { font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .status i { width: 8px; height: 8px; border-radius: 50%; background: #c0392b; display: inline-block; }
+  .status.live i { background: #3fae5a; }
+  nav { display: flex; gap: 4px; background: var(--panel); border-radius: 8px; padding: 3px; }
+  nav button { appearance: none; border: 0; background: transparent; color: var(--muted); font: inherit;
+    padding: 6px 14px; border-radius: 6px; cursor: pointer; }
+  nav button[aria-pressed="true"] { background: var(--line); color: var(--text); }
+  main { flex: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 24px; padding: 16px; }
+  .empty { color: var(--muted); max-width: 420px; text-align: center; }
+
+  /* pairing */
+  .pair { background: var(--panel); border-radius: 12px; padding: 24px; width: min(380px, 100%); }
+  .pair h2 { margin: 0 0 6px; font-size: 18px; }
+  .pair p { margin: 0 0 16px; color: var(--muted); }
+  .pair input { width: 100%; font: 600 28px/1 ui-monospace, Menlo, Consolas, monospace; letter-spacing: 8px; text-align: center;
+    padding: 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  .pair button { margin-top: 12px; width: 100%; padding: 12px; border: 0; border-radius: 8px; background: var(--accent);
+    color: #1b1d1f; font: 600 16px system-ui, sans-serif; cursor: pointer; }
+  .pair .err { color: #e57368; min-height: 1.4em; margin: 10px 0 0; }
+
+  .device { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+  .device .name { color: var(--muted); font-size: 13px; }
+  .extras { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+  .extras button { min-width: 64px; }
+
+  /* every key */
+  .k { appearance: none; border: 0; font: 600 clamp(12px, 2.2vmin, 20px) system-ui, sans-serif; color: #222;
+    background: linear-gradient(#fbfbf8, #e2e2dc); border-radius: 6px; box-shadow: 0 2px 0 #77786f, 0 3px 4px rgba(0,0,0,.35);
+    cursor: pointer; touch-action: manipulation; display: flex; align-items: center; justify-content: center; padding: 0; }
+  .k.down { transform: translateY(2px); box-shadow: 0 0 0 #77786f, 0 1px 2px rgba(0,0,0,.35); filter: brightness(.9); }
+  .k.off { opacity: .35; cursor: default; box-shadow: none; }
+  .k.red { background: linear-gradient(#e0473b, #b8291f); color: #fff; }
+  .k.yellow { background: linear-gradient(#f4d23a, #d6ad12); }
+  .k.green { background: linear-gradient(#3fb45a, #23883b); color: #fff; }
+
+  /* Atron FR compact */
+  /* (the unit is about 78 u wide and 33 u high: it fits the screen either way round) */
+  .frc { --u: min(1.2vw, 2.4vh); position: relative; background: linear-gradient(#c6c7c2, var(--case));
+    border-radius: calc(var(--u) * 2.4); padding: calc(var(--u) * 2.2) calc(var(--u) * 2.2) calc(var(--u) * 2.6);
+    box-shadow: inset 0 2px 0 #e3e4df, inset 0 -3px 0 var(--case-dark), 0 10px 30px rgba(0,0,0,.45);
+    display: grid; grid-template-columns: auto auto; gap: calc(var(--u) * 2.2); align-items: center; }
+  .frc .brand { position: absolute; right: calc(var(--u) * 2.4); top: calc(var(--u) * .5); font: 600 calc(var(--u) * 1.2) system-ui, sans-serif; color: #55574f; }
+  .frc .face { background: var(--bezel); border-radius: calc(var(--u) * 1.4); padding: calc(var(--u) * 1.2);
+    display: grid; grid-template-columns: calc(var(--u) * 4) auto calc(var(--u) * 4); gap: calc(var(--u) * 1); align-items: center; }
+  .frc .soft { display: grid; grid-template-rows: repeat(5, 1fr); gap: calc(var(--u) * 1); height: 100%; }
+  .frc .soft .k { width: calc(var(--u) * 4); height: auto; min-height: calc(var(--u) * 3.4); border-radius: calc(var(--u) * .5); }
+  .frc .lcd { width: calc(var(--u) * 34); height: calc(var(--u) * 22); background: var(--lcd); border-radius: calc(var(--u) * .5);
+    box-shadow: inset 0 0 0 calc(var(--u) * .35) #20252a; overflow: hidden; display: flex; }
+  .frc .lcd img { width: 100%; height: 100%; object-fit: contain; image-rendering: auto; }
+  .frc .pad { display: grid; grid-template-columns: repeat(4, calc(var(--u) * 5.2)); grid-auto-rows: calc(var(--u) * 4.6); gap: calc(var(--u) * 1); }
+  .frc .pad .k { font-size: calc(var(--u) * 1.9); border-radius: calc(var(--u) * .6); }
+
+  /* a device laid out from its model */
+  .gen { position: relative; background: linear-gradient(#45494e, #2f3337); border-radius: 14px;
+    box-shadow: 0 10px 30px rgba(0,0,0,.45); }
+  .gen .lcd { position: absolute; background: #0d0f0e; overflow: hidden; border-radius: 3px; }
+  .gen .lcd img { width: 100%; height: 100%; object-fit: fill; display: block; }
+  .gen .k { position: absolute; font-size: clamp(10px, 1.8vmin, 18px); }
+  .lcd img:not([src]) { visibility: hidden; }
+
+  /* the device as the bus's model shows it: its picture, the live display over it, and a
+     clear place to tap over each key */
+  .real { position: relative; filter: drop-shadow(0 10px 24px rgba(0,0,0,.5)); }
+  .real > img.body { position: absolute; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+  .real .lcd { position: absolute; overflow: hidden; pointer-events: none; }
+  .real .lcd img { width: 100%; height: 100%; object-fit: fill; display: block; }
+  .real .t { position: absolute; appearance: none; border: 0; padding: 0; background: transparent; border-radius: 12%;
+    cursor: pointer; touch-action: manipulation; transition: background-color .06s, box-shadow .06s; }
+  .real .t.down { background: rgba(0,0,0,.28); box-shadow: inset 0 2px 6px rgba(0,0,0,.45); }
+  .real .t:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .extras .k { padding: 8px 14px; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VoyOMSI Telemetrie</h1>
+  <span class="bus" id="bus"></span>
+  <nav id="tabs" hidden></nav>
+  <span class="status" id="status"><i></i><span>Getrennt</span></span>
+</header>
+<main id="main"><p class="empty">Verbinde …</p></main>
+<script>
+"use strict";
+const $ = (s) => document.querySelector(s);
+const main = $("#main");
+const store = {
+  get token() { try { return localStorage.getItem("voyomsi.telemetry.token") || ""; } catch (e) { return ""; } },
+  set token(v) { try { v ? localStorage.setItem("voyomsi.telemetry.token", v) : localStorage.removeItem("voyomsi.telemetry.token"); } catch (e) {} },
+  get view() { try { return localStorage.getItem("voyomsi.telemetry.view") || ""; } catch (e) { return ""; } },
+  set view(v) { try { localStorage.setItem("voyomsi.telemetry.view", v); } catch (e) {} },
+};
+let ws = null, bus = null, view = store.view, retry = 0;
+const images = new Map(); // device id -> blob url
+const imgs = new Map();   // device id -> [img elements]
+const faces = new Map();  // device id -> blob url of its whole front, as the bus's model shows it
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+function setStatus(live, text) {
+  const s = $("#status");
+  s.classList.toggle("live", live);
+  s.querySelector("span").textContent = text;
+}
+
+/* ---------- pairing ---------- */
+function showPairing(message) {
+  $("#tabs").hidden = true;
+  $("#bus").textContent = "";
+  main.replaceChildren();
+  const box = el("form", "pair");
+  box.append(el("h2", null, "Tablet koppeln"),
+    el("p", null, "Gib den sechsstelligen Code ein, den VoyOMSI im Menü unter „Telemetrie“ zeigt."));
+  const input = el("input");
+  Object.assign(input, { inputMode: "numeric", autocomplete: "one-time-code", maxLength: 6, pattern: "[0-9]{6}", placeholder: "000000", required: true });
+  input.setAttribute("aria-label", "Code");
+  const err = el("p", "err", message || "");
+  const go = el("button", null, "Koppeln");
+  go.type = "submit";
+  box.append(input, go, err);
+  box.addEventListener("submit", (e) => { e.preventDefault(); pair(input.value, err); });
+  main.append(box);
+  input.focus();
+}
+
+async function pair(code, err) {
+  code = (code || "").replace(/\D/g, "");
+  if (code.length !== 6) { if (err) err.textContent = "Der Code hat sechs Ziffern."; return; }
+  try {
+    const r = await fetch("/api/pair", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, name: deviceName() }) });
+    if (r.status === 429) { showPairing("Zu viele falsche Codes. Warte eine Minute."); return; }
+    if (!r.ok) { showPairing("Der Code stimmt nicht oder ist abgelaufen."); return; }
+    const j = await r.json();
+    store.token = j.token;
+    connect();
+  } catch (e) { showPairing("Das Spiel ist nicht erreichbar."); }
+}
+
+function deviceName() {
+  const ua = navigator.userAgent;
+  const m = ua.match(/\(([^;)]+)/);
+  return (m ? m[1] : "Tablet").slice(0, 60);
+}
+
+/* ---------- connection ---------- */
+function connect() {
+  if (!store.token) { showPairing(); return; }
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => ws.send(JSON.stringify({ t: "hello", token: store.token }));
+  ws.onmessage = (m) => {
+    if (typeof m.data !== "string") return display(m.data);
+    const j = JSON.parse(m.data);
+    if (j.t === "welcome") { retry = 0; setStatus(true, "Verbunden"); if (!bus) main.replaceChildren(el("p", "empty", "Warte auf den Bus …")); }
+    else if (j.t === "denied") { store.token = ""; ws.onclose = null; ws.close(); setStatus(false, "Nicht gekoppelt"); showPairing("Das Tablet ist nicht (mehr) gekoppelt."); }
+    else if (j.t === "bus") newBus(j);
+  };
+  ws.onclose = () => {
+    setStatus(false, "Getrennt");
+    retry = Math.min(retry + 1, 10);
+    setTimeout(connect, 500 * retry);
+  };
+}
+
+function display(buf) {
+  const b = new Uint8Array(buf);
+  if (b.length < 6 || !bus) return;
+  const dev = b[0] & 0x7f;
+  const version = new DataView(buf).getUint32(1, true);
+  if (version !== bus.version) return;
+  const url = URL.createObjectURL(new Blob([b.subarray(5)], { type: "image/png" }));
+  if (b[0] & 0x80) {
+    // the device's face: it is drawn from now on as the bus shows it
+    const old = faces.get(dev);
+    faces.set(dev, url);
+    if (old) URL.revokeObjectURL(old);
+    render();
+    return;
+  }
+  const old = images.get(dev);
+  images.set(dev, url);
+  for (const img of imgs.get(dev) || []) img.src = url;
+  if (old) setTimeout(() => URL.revokeObjectURL(old), 1000);
+}
+
+function press(dev, key, down) {
+  if (ws && ws.readyState === 1 && bus) ws.send(JSON.stringify({ t: "key", bus: bus.version, dev, key, down }));
+}
+
+/* ---------- drawing ---------- */
+const KINDS = { printer: "Drucker", ibis: "IBIS" };
+const FRC_ROLES = new Set(["l1", "l2", "l3", "l4", "l5", "r1", "r2", "r3", "r4", "r5", "clear", "up", "down", "enter", "f", "plus", "star",
+  "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+
+/* a new bus: the pictures of the last are gone */
+function newBus(j) {
+  for (const u of [...images.values(), ...faces.values()]) URL.revokeObjectURL(u);
+  images.clear();
+  faces.clear();
+  bus = j;
+  render();
+}
+
+function render() {
+  imgs.clear();
+  $("#bus").textContent = bus.name || "";
+  const kinds = [...new Set(bus.devices.map((d) => d.kind))];
+  const tabs = $("#tabs");
+  tabs.replaceChildren();
+  const views = kinds.map((k) => [k, KINDS[k] || k]);
+  if (kinds.length > 1) views.push(["both", "Beide"]);
+  if (!views.some(([v]) => v === view)) view = views.length ? views[0][0] : "";
+  for (const [v, label] of views) {
+    const b = el("button", null, label);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(v === view));
+    b.onclick = () => { view = v; store.view = v; render(); };
+    tabs.append(b);
+  }
+  tabs.hidden = views.length < 2;
+  main.replaceChildren();
+  const shown = bus.devices.filter((d) => view === "both" || d.kind === view);
+  if (!bus.name) { main.append(el("p", "empty", "Kein Bus. Sobald du einen Bus fährst, erscheinen hier sein Drucker und sein IBIS.")); return; }
+  if (!shown.length) { main.append(el("p", "empty", "Dieser Bus hat keinen Fahrscheindrucker und kein IBIS, die VoyOMSI erkennt.")); return; }
+  for (const d of shown) main.append(device(d, shown.length));
+}
+
+function keyButton(d, key, label, cls) {
+  const b = el("button", "k" + (cls ? " " + cls : ""), label);
+  b.type = "button";
+  if (!key) { b.classList.add("off"); b.disabled = true; b.title = "Diese Taste hat der Bus nicht"; return b; }
+  b.title = key.event;
+  let held = false;
+  const down = (e) => { e.preventDefault(); if (held) return; held = true; b.classList.add("down");
+    if (b.setPointerCapture && e.pointerId != null) try { b.setPointerCapture(e.pointerId); } catch (x) {}
+    if (navigator.vibrate) navigator.vibrate(12); press(d.id, key.id, true); };
+  const up = () => { if (!held) return; held = false; b.classList.remove("down"); press(d.id, key.id, false); };
+  b.addEventListener("pointerdown", down);
+  b.addEventListener("pointerup", up);
+  b.addEventListener("pointercancel", up);
+  b.addEventListener("lostpointercapture", up);
+  b.addEventListener("contextmenu", (e) => e.preventDefault());
+  return b;
+}
+
+function screen(d, cls) {
+  const box = el("div", cls);
+  const img = el("img");
+  img.alt = "Display";
+  img.draggable = false;
+  if (images.has(d.id)) img.src = images.get(d.id);
+  imgs.set(d.id, [...(imgs.get(d.id) || []), img]);
+  box.append(img);
+  return box;
+}
+
+function device(d, count) {
+  const wrap = el("section", "device");
+  wrap.setAttribute("aria-label", d.word);
+  const real = faces.has(d.id);
+  const drawn = d.layout === "atron_fr_compact" && !real;
+  wrap.append(real ? realFace(d, count) : drawn ? frCompact(d, count) : generic(d, count));
+  // keys the face has no place for: off the panel, or (the drawn FR compact) of no role of it
+  const extras = drawn ? d.keys.filter((k) => !FRC_ROLES.has(k.role)) : d.keys.filter((k) => !k.panel);
+  if (extras.length) {
+    const row = el("div", "extras");
+    for (const k of extras) row.append(keyButton(d, k, k.label));
+    wrap.append(row);
+  }
+  if (count > 1) wrap.append(el("span", "name", (KINDS[d.kind] || d.kind) + " · " + d.word));
+  return wrap;
+}
+
+function frCompact(d, count) {
+  const by = (r) => d.keys.find((k) => k.role === r && k.panel) || d.keys.find((k) => k.role === r);
+  const box = el("div", "frc");
+  if (count > 1) box.style.setProperty("--u", "min(1.2vw, 1.25vh)");
+  box.append(el("span", "brand", "FR compact"));
+  const face = el("div", "face");
+  const left = el("div", "soft"), right = el("div", "soft");
+  for (let i = 1; i <= 5; i++) {
+    left.append(keyButton(d, by("l" + i), ""));
+    right.append(keyButton(d, by("r" + i), ""));
+  }
+  face.append(left, screen(d, "lcd"), right);
+  const pad = el("div", "pad");
+  const keys = [["clear", "C", "red"], ["7", "7"], ["8", "8"], ["9", "9"],
+    ["up", "▲", "yellow"], ["4", "4"], ["5", "5"], ["6", "6"],
+    ["down", "▼", "yellow"], ["1", "1"], ["2", "2"], ["3", "3"],
+    ["enter", "↵", "green"], ["plus", "+"], ["0", "0"], ["star", "*"],
+    ["f", "F"]];
+  for (const [role, label, cls] of keys) pad.append(keyButton(d, by(role), label, cls));
+  box.append(face, pad);
+  return box;
+}
+
+/* the size a device's face takes on the screen */
+function fit(box, d, count) {
+  const wide = window.innerWidth > window.innerHeight;
+  const side = count > 1 && wide;
+  const maxW = Math.min(window.innerWidth - 32, side ? (window.innerWidth - 72) / 2 : 1100);
+  const maxH = (window.innerHeight - 150) / (count > 1 && !side ? 2 : 1);
+  let w = maxW, h = w / Math.max(d.aspect, 0.2);
+  if (h > maxH) { h = maxH; w = h * d.aspect; }
+  box.style.width = w + "px";
+  box.style.height = h + "px";
+  return [w, h];
+}
+const place = (e, r) => Object.assign(e.style, { left: r[0] * 100 + "%", top: r[1] * 100 + "%", width: r[2] * 100 + "%", height: r[3] * 100 + "%" });
+
+/* a fingertip's room at least round a key's place */
+function reach(r, w, h) {
+  r = [...r];
+  const minW = 34 / w, minH = 34 / h;
+  if (r[2] < minW) { r[0] -= (minW - r[2]) / 2; r[2] = minW; }
+  if (r[3] < minH) { r[1] -= (minH - r[3]) / 2; r[3] = minH; }
+  return r;
+}
+
+function realFace(d, count) {
+  const box = el("div", "real");
+  const [w, h] = fit(box, d, count);
+  const body = el("img", "body");
+  body.alt = "";
+  body.draggable = false;
+  body.src = faces.get(d.id);
+  box.append(body);
+  if (d.display) { const s = screen(d, "lcd"); place(s, d.display); box.append(s); }
+  for (const k of d.keys.filter((k) => k.panel)) {
+    const b = keyButton(d, k, "", "t");
+    b.className = "t";
+    b.setAttribute("aria-label", k.label || k.event);
+    place(b, reach(k.rect, w, h));
+    box.append(b);
+  }
+  return box;
+}
+
+function generic(d, count) {
+  const box = el("div", "gen");
+  const [w, h] = fit(box, d, count);
+  if (d.display) { const s = screen(d, "lcd"); place(s, d.display); box.append(s); }
+  for (const k of d.keys.filter((k) => k.panel)) {
+    const b = keyButton(d, k, k.label.length > 4 ? "" : k.label);
+    place(b, reach(k.rect, w, h));
+    box.append(b);
+  }
+  return box;
+}
+
+addEventListener("resize", () => { if (bus) render(); });
+
+/* a code in the address (the QR code): pair with it, then take it out of the address */
+function codeInAddress() {
+  const m = location.hash.match(/code=(\d{6})/);
+  if (m) history.replaceState(null, "", location.pathname);
+  return m && m[1];
+}
+/* (also when the page is open already and only the address's code changed) */
+addEventListener("hashchange", () => { const c = codeInAddress(); if (c) pair(c); });
+const first = codeInAddress();
+if (first) pair(first); else connect();
+</script>
+</body>
+</html>

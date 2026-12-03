@@ -260,19 +260,15 @@ impl FontAtlas {
                 x += self.font.gap;
                 continue;
             };
-            let gw = (g.x1 - g.x0).max(0);
-            for gy in 0..glyph_h {
+            let gw = g.x1.saturating_sub(g.x0).max(0);
+            // (only the rows and columns inside both the bitmap and the picture: a font file's
+            // sizes of two billion pixels were walked through one by one)
+            for gy in overlap(glyph_h, g.y, self.height, y0, h) {
                 let sy = g.y + gy;
                 let dy = y0 + gy;
-                if sy < 0 || sy >= self.height as i32 || dy < 0 || dy >= h as i32 {
-                    continue;
-                }
-                for gx in 0..gw {
+                for gx in overlap(gw, g.x0, self.width, x, w) {
                     let sx = g.x0 + gx;
                     let dx = x + gx;
-                    if sx < 0 || sx >= self.width as i32 || dx < 0 || dx >= w as i32 {
-                        continue;
-                    }
                     let si = ((sy as u32 * self.width + sx as u32) * 4) as usize;
                     let a = self.alpha[si];
                     if a == 0 {
@@ -289,9 +285,21 @@ impl FontAtlas {
                     out[di + 3] = out[di + 3].max(a);
                 }
             }
-            x += gw + self.font.gap;
+            x = x.saturating_add(gw).saturating_add(self.font.gap);
         }
     }
+}
+
+/// The steps `0..len` at which both `a + i` lies in `0..a_size` and `b + i` in `0..b_size`
+/// (a glyph's row or column in its bitmap and in the picture it is drawn into).
+pub fn overlap(len: i32, a: i32, a_size: u32, b: i32, b_size: u32) -> std::ops::Range<i32> {
+    let (len, a, b) = (len as i64, a as i64, b as i64);
+    let lo = 0.max(-a).max(-b);
+    let hi = len.min(a_size as i64 - a).min(b_size as i64 - b);
+    if hi <= lo {
+        return 0..0;
+    }
+    lo as i32..hi as i32
 }
 
 #[cfg(test)]

@@ -99,7 +99,13 @@ pub(crate) struct Layouter<'a> {
     pub(crate) vw: f32,
     pub(crate) vh: f32,
     pub(crate) imgs: &'a ImageStore,
+    /// How many shrink-to-fit probes are under way (each lays its box out twice, so nested
+    /// inline blocks cost 2^depth: past `MAX_PROBES` a box keeps the full width).
+    pub(crate) probes: std::cell::Cell<u32>,
 }
+
+/// Nested inline blocks that still shrink to their content.
+const MAX_PROBES: u32 = 8;
 
 impl<'a> Layouter<'a> {
     pub(crate) fn tw(&self, s: &str, px: f32, bold: bool) -> f32 {
@@ -304,10 +310,12 @@ impl<'a> Layouter<'a> {
         let st = self.style_of(idx, ps);
         let [mt, mr, mb, ml] = st.margin;
         let [pt, pr, pb, pl] = st.padding;
-        if force.is_none() && st.inline_block && st.width.is_none() {
+        if force.is_none() && st.inline_block && st.width.is_none() && self.probes.get() < MAX_PROBES {
             // shrink to fit: lay it out at full width, then narrow it to what the content used
             let auto = (avail - ml - mr - pl - pr).max(0.0);
+            self.probes.set(self.probes.get() + 1);
             let probe = self.build_w(idx, ps, x0, y0, avail, pct_h, Some(auto));
+            self.probes.set(self.probes.get() - 1);
             let nat = natural_width(&probe, x0 + ml + pl);
             return self.build_w(idx, ps, x0, y0, avail, pct_h, Some(nat.ceil().min(auto)));
         }

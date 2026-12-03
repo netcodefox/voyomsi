@@ -66,7 +66,8 @@ pub fn parse_wav(bytes: &[u8]) -> Result<WavData> {
             if let Some(n) = ds64_data.filter(|_| raw == u32::MAX) {
                 size = n as usize;
             }
-            if raw == 0 || raw == u32::MAX || p + 8 + size > bytes.len() {
+            // (an RF64 size the ds64 chunk gave stands: what follows the data is no sound)
+            if raw == 0 || (raw == u32::MAX && ds64_data.is_none()) || p + 8 + size > bytes.len() {
                 size = bytes.len() - (p + 8);
             }
         }

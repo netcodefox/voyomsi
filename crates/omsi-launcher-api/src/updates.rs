@@ -9,6 +9,12 @@ fn with<T>(f: impl FnOnce(&mut Updater) -> T) -> T {
     f(held.get_or_insert_with(Updater::default))
 }
 
+/// Whether the launcher's own update is being installed (the self-test and the swap). Not
+/// while restarting: `update_relaunch` ends the program in that state.
+pub fn installing() -> bool {
+    UPDATER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|u| matches!(u.status(), Status::Installing(_)))
+}
+
 pub fn allowed() -> bool {
     !updater::STORE_BUILD && !omsi_cfg::flags::OMSI_NO_UPDATE.is_set()
 }

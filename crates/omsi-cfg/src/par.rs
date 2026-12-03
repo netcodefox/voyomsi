@@ -8,8 +8,10 @@
 //! thread and lets workers join in: every item goes to whoever is free first, the caller
 //! too, and the caller only ever waits for items a worker has already started.
 
+use std::any::Any;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The items' address, shared with the helpers (each index is claimed by one thread only).
 struct SendPtr<T>(*mut T);
@@ -32,6 +34,10 @@ struct Shared {
     /// only after claiming an index below `len`, and the call does not return before every
     /// claimed index is done, so it is never read after the call.
     body: usize,
+    /// The first panic of an item: caught where it happened, so that every claimed item is
+    /// still counted (a panic leaving the call early would free the body and the items
+    /// while helpers still used them), and raised again on the caller once all are done.
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 /// Run `f` on every item, on the calling thread and on up to `helpers` workers of the
@@ -59,6 +65,7 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
         done: AtomicUsize::new(0),
         len,
         body: &body as *const &(dyn Fn(usize) + Sync) as usize,
+        panic: Mutex::new(None),
     });
     fn work(s: &Shared) {
         loop {
@@ -69,7 +76,9 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
             // SAFETY: see `Shared::body`: a claimed index keeps the caller (and so the
             // body it points to) waiting until `done` counts it.
             let body = unsafe { &*(s.body as *const &(dyn Fn(usize) + Sync)) };
-            body(i);
+            if let Err(p) = catch_unwind(AssertUnwindSafe(|| body(i))) {
+                s.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(p);
+            }
             s.done.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -82,6 +91,10 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
     while shared.done.load(Ordering::Acquire) < len {
         std::hint::spin_loop();
         std::thread::yield_now();
+    }
+    // every item is done and no helper touches the body again: an item's panic goes on here
+    if let Some(p) = shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        resume_unwind(p);
     }
 }
 
@@ -97,6 +110,23 @@ pub fn helpers_for(total: f64, per_helper: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_item_waits_for_the_others_and_is_raised_after() {
+        let mut items: Vec<u32> = (0..256).collect();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            frame_each(&mut items, 4, |v| {
+                if *v == 7 {
+                    panic!("item 7");
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                *v += 1000;
+            });
+        }));
+        assert!(r.is_err());
+        // every other item was still visited, all before the call returned
+        assert_eq!(items.iter().filter(|&&v| v >= 1000).count(), 255);
+    }
 
     #[test]
     fn every_item_once_with_and_without_helpers() {

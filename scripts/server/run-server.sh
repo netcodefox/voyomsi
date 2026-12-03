@@ -56,7 +56,7 @@ cfg_set() {
     { key = $0; sub(/=.*/, "", key); gsub(/^[ \t]+|[ \t]+$/, "", key) }
     $0 !~ /^[ \t]*#/ && index($0, "=") && key == k { if (!done) print k " = " v; done = 1; next }
     { print }
-    END { if (!done) print k " = " v }' "$cfg" > "$tmp" && mv "$tmp" "$cfg"
+    END { if (!done) print k " = " v }' "$cfg" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$cfg"
 }
 
 maps_file="$(mktemp)"

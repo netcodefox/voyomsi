@@ -1779,11 +1779,21 @@ pub fn list_profiles() -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Whether `name` can be a driver: a plain file name in `Drivers` (no folder, no drive, not
+/// `..`), as `create_profile` makes them. A name from an edited config is not trusted further.
+pub fn plain_profile_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !name.contains(['/', '\\', ':']) && name != ".." && name != "."
+}
+
 pub fn get_profile(name: &str) -> Result<Profile> {
     let root = root()?;
     let name = name.trim();
     if name.is_empty() {
         return Err(anyhow!("a profile needs a name"));
+    }
+    if !plain_profile_name(name) {
+        return Err(anyhow!("the name must be a plain file name"));
     }
     let file = driver_read_path(&root, name);
     let driver = omsi_content::driver::Driver::load(&file).ok();
@@ -2978,7 +2988,7 @@ fn duty_args_for_root(d: &Duty, root: &Path) -> Result<Vec<String>> {
     }
     if let Some(sit) = d.situation.as_deref().filter(|s| !s.trim().is_empty()) {
         let mut a = vec!["--root".into(), root.to_string_lossy().to_string(), "--no-menu".into(), "--situation".into(), sit.to_string()];
-        if let Some(p) = d.profile.as_deref().filter(|p| !p.trim().is_empty()) {
+        if let Some(p) = d.profile.as_deref().filter(|p| plain_profile_name(p)) {
             a.extend(["--driver".into(), format!("Drivers/{}.odr", p.trim())]);
         }
         // the traffic and the people as for any other start: a situation file keeps the
@@ -3105,7 +3115,7 @@ fn duty_args_for_root(d: &Duty, root: &Path) -> Result<Vec<String>> {
             a.extend(["--lan-name".into(), name.trim().to_string()]);
         }
     }
-    if !profile.trim().is_empty() {
+    if plain_profile_name(&profile) {
         a.extend(["--driver".into(), format!("Drivers/{}.odr", profile.trim())]);
     }
     Ok(a)

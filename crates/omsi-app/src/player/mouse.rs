@@ -239,24 +239,7 @@ impl Player {
     pub(crate) fn click(&mut self, origin: DVec3, dir: Vec3, spread: f32) -> Option<usize> {
         self.release();
         if let Some(i) = self.pick(origin, dir, spread) {
-            let ev = self.vehicle.ty.model.meshes[self.vehicle.ty.meshes[i].def_index]
-                .mouse_event
-                .clone()
-                .unwrap();
-            log::info!("mouse event {ev}");
-            let plain = self.vehicle.trigger(&ev);
-            // Momentary `[mouseevent]` buttons (Aachen ibox / ticket printer, #744) set a
-            // flag in the press trigger and clear it in `_drag` / `_off`. The frame script
-            // is what acts on the flag. Run that frame now, before the next redraw's
-            // `_drag` (or a quick `_off`) zeroes it and the click does nothing.
-            self.vehicle.update_scripts_only(0.0);
-            // Clear the press flag immediately after the frame consumed it. Otherwise a
-            // held click can be processed again on the next `tick` (digit keys append
-            // twice: `1`→`11`, and ibox `0`/`D11` becomes `1`→`10`→`100`).
-            self.clear_momentary_mouse_flag(&ev);
-            self.pressed_mesh = Some(i);
-            self.press_info = (plain, 0.0);
-            self.auto_drag = None;
+            self.press_mesh(i);
             return Some(i);
         }
         let (ti, i) = self.pick_trailer(origin, dir, spread)?;
@@ -271,6 +254,48 @@ impl Player {
         self.clear_momentary_mouse_flag(&ev);
         self.pressed_trailer_mesh = Some((ti, i));
         Some(i)
+    }
+
+    /// Press the `[mouseevent]` switch of mesh `i` of the bus, as a click on it does; it is
+    /// let go with `release`.
+    fn press_mesh(&mut self, i: usize) {
+        let Some(ev) = self.vehicle.ty.model.meshes[self.vehicle.ty.meshes[i].def_index].mouse_event.clone() else { return };
+        log::info!("mouse event {ev}");
+        let plain = self.vehicle.trigger(&ev);
+        // Momentary `[mouseevent]` buttons (Aachen ibox / ticket printer, #744) set a
+        // flag in the press trigger and clear it in `_drag` / `_off`. The frame script
+        // is what acts on the flag. Run that frame now, before the next redraw's
+        // `_drag` (or a quick `_off`) zeroes it and the click does nothing.
+        self.vehicle.update_scripts_only(0.0);
+        // Clear the press flag immediately after the frame consumed it. Otherwise a
+        // held click can be processed again on the next `tick` (digit keys append
+        // twice: `1`→`11`, and ibox `0`/`D11` becomes `1`→`10`→`100`).
+        self.clear_momentary_mouse_flag(&ev);
+        self.pressed_mesh = Some(i);
+        self.press_info = (plain, 0.0);
+        self.auto_drag = None;
+    }
+
+    /// A key of a ticket printer or an IBIS pressed (`down`) or let go of on a paired tablet
+    /// (`omsi_telemetry`): the switch of mesh `mesh`, which must still carry `event`.
+    pub(crate) fn tablet_key(&mut self, mesh: usize, event: &str, down: bool) {
+        let carries = self
+            .vehicle
+            .ty
+            .meshes
+            .get(mesh)
+            .and_then(|m| self.vehicle.ty.model.meshes[m.def_index].mouse_event.as_deref())
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case(event.trim()));
+        if !carries {
+            return;
+        }
+        if down {
+            self.release();
+            log::info!("tablet: {event}");
+            self.press_mesh(mesh);
+        } else if self.pressed_mesh == Some(mesh) {
+            self.release();
+        }
     }
 
     /// Aachen ibox / ticket-printer style: press sets a flag, `_drag` / `_off` clear it.

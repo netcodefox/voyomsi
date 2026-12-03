@@ -212,8 +212,9 @@ impl Auth {
         let Some(role) = self.role_of(password) else {
             self.all_fails.push(now);
             // (at most so many sources remembered: a flood of addresses forgets the oldest)
-            if self.fails.len() >= 1024 && !self.fails.contains_key(&source) {
-                if let Some(k) = self.fails.keys().next().copied() {
+            if self.fails.len() >= 1024 && !self.fails.contains_key(&key) {
+                let oldest = self.fails.iter().min_by_key(|(_, t)| t.last().copied()).map(|(k, _)| *k);
+                if let Some(k) = oldest {
                     self.fails.remove(&k);
                 }
             }

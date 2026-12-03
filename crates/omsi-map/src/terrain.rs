@@ -75,7 +75,7 @@ impl Terrain {
         let n = self.cells as f32;
         let fx = (x / crate::tile_size() as f32 * n).clamp(0.0, n - 1e-4);
         let fy = (y / crate::tile_size() as f32 * n).clamp(0.0, n - 1e-4);
-        let (ix, iy) = (fx.floor() as usize, fy.floor() as usize);
+        let (ix, iy) = ((fx.floor() as usize).min(self.cells.saturating_sub(1)), (fy.floor() as usize).min(self.cells.saturating_sub(1)));
         let (u, v) = (fx - ix as f32, fy - iy as f32);
         let h00 = self.height_at(ix, iy);
         let h10 = self.height_at(ix + 1, iy);
@@ -93,8 +93,8 @@ impl Terrain {
         let n = self.cells as f32;
         let fx = (x / crate::tile_size() as f32 * n).clamp(0.0, n - 1e-4);
         let fy = (y / crate::tile_size() as f32 * n).clamp(0.0, n - 1e-4);
-        let ix = fx.floor() as usize;
-        let iy = fy.floor() as usize;
+        let ix = (fx.floor() as usize).min(self.cells.saturating_sub(1));
+        let iy = (fy.floor() as usize).min(self.cells.saturating_sub(1));
         let tx = fx - ix as f32;
         let ty = fy - iy as f32;
         let h00 = self.height_at(ix, iy);

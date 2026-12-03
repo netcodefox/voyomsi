@@ -5,7 +5,12 @@ use super::*;
 pub(crate) struct Parser {
     pub(crate) t: Vec<Tok>,
     pub(crate) i: usize,
+    /// How deep the parse is (blocks, expressions, unary operators): a script nested past
+    /// `MAX_NESTING` is refused instead of running out of stack.
+    pub(crate) depth: u32,
 }
+
+const MAX_NESTING: u32 = 256;
 
 impl Parser {
     pub(crate) fn peek(&self) -> &Tok {
@@ -55,7 +60,22 @@ impl Parser {
         Ok(out)
     }
 
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err("the script nests too deep".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.enter()?;
+        let r = self.block_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn block_inner(&mut self) -> Result<Vec<Stmt>, String> {
         self.expect("{")?;
         let mut out = Vec::new();
         while !self.is_p("}") {
@@ -211,6 +231,13 @@ impl Parser {
     }
 
     pub(crate) fn assign(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let r = self.assign_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn assign_inner(&mut self) -> Result<Expr, String> {
         if self.is_arrow() {
             return self.arrow();
         }
@@ -273,6 +300,13 @@ impl Parser {
     }
 
     pub(crate) fn unary(&mut self) -> Result<Expr, String> {
+        self.enter()?;
+        let r = self.unary_inner();
+        self.depth -= 1;
+        r
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr, String> {
         if let Tok::P(p) = self.peek().clone() {
             if matches!(p.as_str(), "!" | "-" | "+") {
                 self.i += 1;

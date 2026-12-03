@@ -723,13 +723,13 @@ impl Model {
                 self.ctc_textures.push((a, b));
             }
             "scripttexture" => {
-                let w = r.i32();
-                let h = r.i32();
+                let w = texture_side(r.i32());
+                let h = texture_side(r.i32());
                 self.script_textures.push((w, h));
             }
             "htmltexture" => {
-                let width = r.i32();
-                let height = r.i32();
+                let width = texture_side(r.i32());
+                let height = texture_side(r.i32());
                 let path = r.str().to_string();
                 let lit = Self::take_lit_flag(r);
                 let script_index = self.script_textures.len();
@@ -739,8 +739,8 @@ impl Model {
             "texttexture" => {
                 let variable = r.str().to_string();
                 let font = r.str().to_string();
-                let width = r.i32();
-                let height = r.i32();
+                let width = texture_side(r.i32());
+                let height = texture_side(r.i32());
                 let full_color = Self::text_full_color(r);
                 let color = r.f32s::<3>();
                 self.text_textures.push(TextTexture { variable, font, width, height, full_color, color, orientation: 0, grid: 1 });
@@ -754,8 +754,8 @@ impl Model {
                 // and the destination display showed the temperature's 7-segment digits.
                 let variable = r.str().to_string();
                 let font = r.str().to_string();
-                let width = r.i32();
-                let height = r.i32();
+                let width = texture_side(r.i32());
+                let height = texture_side(r.i32());
                 let full_color = Self::text_full_color(r);
                 let color = r.f32s::<3>();
                 let extra: Vec<String> = (0..2).map(|_| r.str().to_string()).collect();
@@ -1612,4 +1612,13 @@ mod tests {
         let chain = d.iter().find(|d| d.texture == "chain.dds").unwrap();
         assert!(chain.envmap.is_some() && chain.alpha_set && chain.alpha == 1);
     }
+}
+
+/// A side of a texture a model draws itself ([scripttexture], [htmltexture], [texttexture]):
+/// 0 to 4096 pixels. A mod's 65536 x 65536 wrapped the pixel count around (an empty picture
+/// the first drawing ran past), and 20000 x 20000 took 1.6 GB for every bus.
+pub const MAX_TEXTURE_SIDE: i32 = 4096;
+
+fn texture_side(v: i32) -> i32 {
+    v.clamp(0, MAX_TEXTURE_SIDE)
 }

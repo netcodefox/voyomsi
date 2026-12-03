@@ -66,6 +66,7 @@ omsi-career = { path = "../omsi-career" }
 omsi-soundscape = { path = "../omsi-soundscape" }
 omsi-world = { path = "../omsi-world" }
 omsi-scene = { path = "../omsi-scene" }
+omsi-telemetry = { path = "../omsi-telemetry" }
 omsi-ui = { path = "../omsi-ui" }
 omsi-launcher-core = { path = "../omsi-launcher-core" }
 omsi-launcher-api = { path = "../omsi-launcher-api" }

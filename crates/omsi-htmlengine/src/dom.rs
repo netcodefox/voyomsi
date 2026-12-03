@@ -209,7 +209,9 @@ impl Dom {
                     i += html[i..].find('>').map(|e| e + 1).unwrap_or(html.len() - i);
                     continue;
                 }
-                if !self_closing && !VOID.contains(&name.as_str()) {
+                // (a page nests at most MAX_DEPTH elements: deeper ones are laid beside the
+                // last, so that laying out and copying the tree cannot run out of stack)
+                if !self_closing && !VOID.contains(&name.as_str()) && stack.len() < MAX_DEPTH {
                     stack.push(idx);
                 }
             } else {
@@ -479,3 +481,6 @@ pub(crate) fn parse_css(src: &str) -> Vec<Rule> {
     }
     rules
 }
+
+/// The deepest a page's elements nest.
+const MAX_DEPTH: usize = 256;

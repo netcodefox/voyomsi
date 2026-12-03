@@ -384,6 +384,8 @@ function onGame(sock) {
     if (!linked) sock.destroy();
   }, HELLO_MS);
   let buf = "";
+  // (decoded as one stream: a character split between two chunks stays whole)
+  sock.setEncoding("utf8");
   sock.on("data", (chunk) => {
     if (sock.destroyed) return;
     buf += chunk;

@@ -1252,6 +1252,12 @@ pub struct Peer {
 static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Peer {
+    /// The nonce of the player's hellos (host side): a new game at the same address has
+    /// another one.
+    pub fn nonce(&self) -> Option<u64> {
+        self.nonce
+    }
+
     fn new(addr: Option<SocketAddr>, pose: Pose) -> Peer {
         let now = Instant::now();
         Peer {

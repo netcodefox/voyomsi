@@ -263,6 +263,10 @@ impl App {
                 self.close_game_menu();
                 self.couple();
             }
+            "telemetry_pair" => {
+                self.close_game_menu();
+                self.menus.game_panels.tablet = Some(crate::game_panels::tablet::TabletPanel::default());
+            }
             "uncouple" => {
                 self.close_game_menu();
                 self.uncouple();

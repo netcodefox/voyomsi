@@ -445,7 +445,10 @@ fn exec_cold(s: &mut Stacks, op: &Op, p: &Program, state: &mut State, host: &mut
         Op::StrConcat => {
             // `b a $+`: a appended to b, then a dropped
             let (a, b) = s.sst.split_at_mut(1);
-            b[0].push_str(&a[0]);
+            // (at most MAX_STR: a string doubled 35 times took gigabytes)
+            if b[0].len() + a[0].len() <= MAX_STR {
+                b[0].push_str(&a[0]);
+            }
             s.drop_str();
         }
         Op::StrEq | Op::StrLt | Op::StrGt | Op::StrLe | Op::StrGe => {
@@ -588,9 +591,13 @@ fn b2f(b: bool) -> f32 {
 
 /// Delphi's `Round` of a string function's count (ties to even, as the FPU rounds), none
 /// below 0: Omsi.exe rounds the counts of `$cutBegin`, `$cutEnd`, `$SetLength*` and `$*`.
+/// The longest string a script makes (OMSI's are display texts of some dozen characters): a
+/// width of 10^10 or a string doubled again and again took all the memory there was.
+const MAX_STR: usize = 1 << 16;
+
 fn omsi_round(v: f32) -> usize {
     let r = (v as f64).round_ties_even();
-    if r.is_finite() && r > 0.0 { r.min(1e9) as usize } else { 0 }
+    if r.is_finite() && r > 0.0 { r.min(MAX_STR as f64) as usize } else { 0 }
 }
 
 #[derive(Clone, Copy)]
@@ -634,7 +641,7 @@ fn int_to_str_enh(v: f32, fmt: &str) -> String {
     if rest.is_empty() {
         return "ERROR".into();
     }
-    let width = rest.trim().parse::<i64>().unwrap_or(0).max(0) as usize;
+    let width = rest.trim().parse::<i64>().unwrap_or(0).clamp(0, MAX_STR as i64) as usize;
     if width == 0 {
         return String::new();
     }
@@ -1109,7 +1116,7 @@ mod str_op_tests {
             Op::StrConcat => {
                 let a = s.pop_str();
                 let b = s.pop_str();
-                s.push_str(format!("{b}{a}"))
+                s.push_str(if b.len() + a.len() <= MAX_STR { format!("{b}{a}") } else { b })
             }
             Op::StrEq | Op::StrLt | Op::StrGt | Op::StrLe | Op::StrGe => {
                 let a = s.pop_str();

@@ -187,3 +187,13 @@ forbid omsi-guard omsi-launcher-model
 
 # Lines of Rust in crates/omsi-app (may grow 2 % past this; lower with --update).
 app-lines 80000
+
+# The ticket printer and IBIS on a tablet: the bus as the simulation has it, its displays drawn
+# on the CPU from the bus's own textures, served in the home network. No renderer, sound,
+# interface, multiplayer session or launcher in it.
+forbid omsi-telemetry omsi-render
+forbid omsi-telemetry omsi-audio
+forbid omsi-telemetry omsi-ui
+forbid omsi-telemetry omsi-net
+forbid omsi-telemetry omsi-lan
+forbid omsi-telemetry omsi-launcher-*
