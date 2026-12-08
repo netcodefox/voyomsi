@@ -4,6 +4,7 @@
 
 use super::{button, card, divider, el, note, row, text, title};
 use omsi_plugin::ui::{Anchor, Element, Kind, Panel, Rgba, RowAlign, Weight};
+use omsi_ui::theme::Palette;
 use omsi_ui::tr;
 use std::path::PathBuf;
 
@@ -45,7 +46,7 @@ fn qr_file(url: &str, code: &str) -> Option<PathBuf> {
 }
 
 impl TabletPanel {
-    pub(crate) fn panel(&self, app: &crate::App) -> Panel {
+    pub(crate) fn panel(&self, app: &crate::App, pal: Palette) -> Panel {
         let mut children = vec![row(
             vec![
                 Element { color: Some(ACCENT), ..el(None, Kind::Icon { name: "smartphone".into(), size: 22.0 }) },
@@ -57,9 +58,9 @@ impl TabletPanel {
         let Some(tel) = app.integrations.telemetry.as_ref().map(|l| &l.tel) else {
             children.push(text(&tr("Switch on \"Ticket printer and IBIS on a tablet\" in the options first."), 13.0, Weight::Regular));
             if app.integrations.telemetry_error.is_some() {
-                children.push(note(&tr("The game could not open its port for the tablet. Another program may be using it.")));
+                children.push(note(&tr("The game could not open its port for the tablet. Another program may be using it."), pal));
             }
-            return card(Anchor::Center, 0.0, 0.0, 460.0, 236, children);
+            return card(Anchor::Center, 0.0, 0.0, 460.0, 236, pal, children);
         };
         let server = &tel.server;
         let (code, left) = server.code();
@@ -71,12 +72,12 @@ impl TabletPanel {
             text(&server.address(), 15.0, Weight::Bold),
             Element { color: Some(Rgba([170, 170, 170, 255])), ..text(&tr("Code"), 12.0, Weight::Medium) },
             Element { color: Some(ACCENT), ..text(&format!("{} {}", &code[..3], &code[3..]), 30.0, Weight::Bold) },
-            note(&tr("Good for {} more minutes, and for one tablet").replacen("{}", &left.div_ceil(60).to_string(), 1)),
+            note(&tr("Good for {} more minutes, and for one tablet").replacen("{}", &left.div_ceil(60).to_string(), 1), pal),
         ];
         let devices = tel.devices();
         if app.player.is_some() {
             let kinds: Vec<String> = devices.iter().map(|d| format!("{} ({})", d.word, tr(if d.kind == omsi_telemetry::Kind::Printer { "ticket printer" } else { "IBIS" }))).collect();
-            facts.push(note(&if kinds.is_empty() { tr("This bus has no ticket printer or IBIS the tablet can show").into_owned() } else { format!("{}: {}", tr("In this bus"), kinds.join(", ")) }));
+            facts.push(note(&if kinds.is_empty() { tr("This bus has no ticket printer or IBIS the tablet can show").into_owned() } else { format!("{}: {}", tr("In this bus"), kinds.join(", ")) }, pal));
         }
         let column = Element { grow: true, ..el(None, Kind::Box { children: facts, gap: 4.0 }) };
         children.push(row(qr.into_iter().chain(std::iter::once(column)).collect(), RowAlign::Start));
@@ -90,8 +91,8 @@ impl TabletPanel {
         if !paired.is_empty() {
             children.push(button("forget_all", &tr("Remove all tablets"), None));
         }
-        children.push(note(&tr("Only devices in your home network can connect, and only once paired. A removed tablet is cut off at once.")));
-        card(Anchor::Center, 0.0, 0.0, 520.0, 236, children)
+        children.push(note(&tr("Only devices in your home network can connect, and only once paired. A removed tablet is cut off at once."), pal));
+        card(Anchor::Center, 0.0, 0.0, 520.0, 236, pal, children)
     }
 }
 

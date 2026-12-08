@@ -18,9 +18,9 @@ use anyhow::Result;
 use glam::DVec3;
 use hashbrown::HashMap;
 use omsi_sim::ai_motion::{AiBody, MotionKind};
+use omsi_sim::ai_traffic::TrafficSim;
 use omsi_sim::ai_traffic::bus_service::BusService;
 use omsi_sim::ai_traffic::setup::RandomTypes;
-use omsi_sim::ai_traffic::TrafficSim;
 use omsi_sim::traffic::{AiState, LaneKind, Network};
 use omsi_sim::{VehicleInstance, VehicleType};
 use std::path::Path;
@@ -33,10 +33,11 @@ use omsi_sim::ai_traffic::model::*;
 use omsi_sim::ai_traffic::viewer::*;
 use omsi_sim::view_events::TrafficEvent;
 
-pub use omsi_sim::ai_traffic::AI_SCHEMES;
-pub(crate) use omsi_sim::ai_traffic::model::{vehicle_bodies, AiCar, BusSetup, ParkPlan, PlayerBox};
-pub(crate) use setup::warm_up;
+pub(crate) use omsi_sim::ai_traffic::model::{
+    AiCar, BusSetup, ParkPlan, PlayerBox, vehicle_bodies,
+};
 pub(crate) use omsi_sim::ai_traffic::viewer::Viewer;
+pub(crate) use setup::warm_up;
 
 /// The traffic simulation with what the game makes of it: the cars' sounds (played by the
 /// view sync, `crate::view_sync::traffic_audio`). Everything of
@@ -63,6 +64,7 @@ pub struct Traffic {
     /// The bus the player rides in on foot, heard from inside: its whole `[sound]` set as
     /// the player's own bus is heard from its cab (#1286).
     pub(crate) riding_sounds: Option<(u64, omsi_audio::SoundSet)>,
+    pub(crate) ridden: Option<u64>,
     /// `[sound_ai]` configurations by file.
     pub(crate) sound_cfgs: HashMap<std::path::PathBuf, Option<Arc<omsi_vehicle::SoundCfg>>>,
     /// Shared script environment for existing AI and for their next `{init}`.
@@ -70,7 +72,8 @@ pub struct Traffic {
     /// What each vehicle definition (by its file) is heard with, its paths resolved once:
     /// a car waiting for its clips looked them all up on the disk again every frame, and a
     /// car without a usable sound configuration did so as long as it was near.
-    pub(crate) sound_plans: HashMap<std::path::PathBuf, Option<Arc<crate::view_sync::traffic_audio::SoundPlan>>>,
+    pub(crate) sound_plans:
+        HashMap<std::path::PathBuf, Option<Arc<crate::view_sync::traffic_audio::SoundPlan>>>,
     /// The traffic light lamps updated in turns far off (see `view_sync::traffic`): the
     /// frames counted, and the seconds each far lamp's script is owed, by script.
     pub(crate) lamp_turn: u32,
@@ -112,6 +115,7 @@ impl Traffic {
             sounds: HashMap::new(),
             orphan_sounds: Vec::new(),
             riding_sounds: None,
+            ridden: None,
             sound_cfgs: HashMap::new(),
             script_environment: None,
             sound_plans: HashMap::new(),

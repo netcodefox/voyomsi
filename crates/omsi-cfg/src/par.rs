@@ -34,6 +34,10 @@ struct Shared {
     /// only after claiming an index below `len`, and the call does not return before every
     /// claimed index is done, so it is never read after the call.
     body: usize,
+    /// The calling thread, woken by whoever finishes the last item (it sleeps while it waits
+    /// for items a helper has started: spinning there kept a core busy for nothing when the
+    /// helper had been descheduled).
+    caller: std::thread::Thread,
     /// The first panic of an item: caught where it happened, so that every claimed item is
     /// still counted (a panic leaving the call early would free the body and the items
     /// while helpers still used them), and raised again on the caller once all are done.
@@ -65,6 +69,7 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
         done: AtomicUsize::new(0),
         len,
         body: &body as *const &(dyn Fn(usize) + Sync) as usize,
+        caller: std::thread::current(),
         panic: Mutex::new(None),
     });
     fn work(s: &Shared) {
@@ -79,7 +84,9 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
             if let Err(p) = catch_unwind(AssertUnwindSafe(|| body(i))) {
                 s.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(p);
             }
-            s.done.fetch_add(1, Ordering::AcqRel);
+            if s.done.fetch_add(1, Ordering::AcqRel) + 1 == s.len {
+                s.caller.unpark();
+            }
         }
     }
     for _ in 0..helpers.min(len - 1) {
@@ -88,9 +95,15 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
     }
     work(&shared);
     // Only items a helper is working on right now are left: wait for those, briefly.
+    // (a short spin first: most waits are a few microseconds; then asleep, woken by the last
+    // item, with a timeout as a net)
+    let spin_until = std::time::Instant::now() + std::time::Duration::from_micros(40);
     while shared.done.load(Ordering::Acquire) < len {
-        std::hint::spin_loop();
-        std::thread::yield_now();
+        if std::time::Instant::now() < spin_until {
+            std::hint::spin_loop();
+        } else {
+            std::thread::park_timeout(std::time::Duration::from_micros(300));
+        }
     }
     // every item is done and no helper touches the body again: an item's panic goes on here
     if let Some(p) = shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -133,7 +146,10 @@ mod tests {
         for helpers in [0, 1, 3, 16] {
             let mut v: Vec<u64> = (0..1000).collect();
             frame_each(&mut v, helpers, |x| *x = *x * 2 + 1);
-            assert!(v.iter().enumerate().all(|(i, &x)| x == i as u64 * 2 + 1), "helpers {helpers}");
+            assert!(
+                v.iter().enumerate().all(|(i, &x)| x == i as u64 * 2 + 1),
+                "helpers {helpers}"
+            );
         }
         let mut empty: Vec<u8> = Vec::new();
         frame_each(&mut empty, 4, |_| unreachable!());

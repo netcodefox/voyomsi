@@ -2,6 +2,10 @@
 //! own, macOS' through `osascript`, Linux' through zenity or kdialog (else on the terminal),
 //! in the settings' language where there is a text for it (English otherwise).
 
+#[cfg(any(windows, target_os = "macos"))]
+use omsi_launcher_lib::i18n::tr;
+use omsi_launcher_lib::i18n::trf;
+
 /// The messages the guard can show.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Message {
@@ -10,18 +14,15 @@ pub enum Message {
     /// The version did not start; the one before it is back and starts now.
     WentBack { from: String, to: String },
     /// The project lists the version as broken; it was replaced (by `to`).
-    ReplacedBroken { from: String, to: String, why: String },
+    ReplacedBroken {
+        from: String,
+        to: String,
+        why: String,
+    },
     /// The version did not start; it starts once more in safe mode.
     SafeMode { version: String },
     /// Nothing helped: what the player can do.
     GiveUp { version: String, log: String },
-}
-
-/// The settings' language (`language=ENG|DEU|FRA|RUS` in settings.cfg).
-fn language() -> String {
-    let guard = omsi_platform::recovery::guard_dir();
-    let file = guard.parent().unwrap_or(&guard).join("settings.cfg");
-    std::fs::read_to_string(file).ok().and_then(|t| t.lines().find_map(|l| l.trim().strip_prefix("language=").map(|v| v.trim().to_ascii_uppercase()))).unwrap_or_else(|| "ENG".to_string())
 }
 
 const DOWNLOADS: &str = "https://github.com/netcodefox/voyomsi/releases/latest";
@@ -29,28 +30,31 @@ const DOWNLOADS: &str = "https://github.com/netcodefox/voyomsi/releases/latest";
 impl Message {
     /// The text in the settings' language.
     pub fn text(&self) -> String {
-        self.text_in(&language())
-    }
-
-    pub fn text_in(&self, lang: &str) -> String {
-        let ru = lang == "RUS";
-        let de = lang == "DEU";
         match self {
-            Message::Updated { from, to } if ru => format!("VoyOMSI {from} не смог запуститься на этом компьютере.\n\nИгра сама обновилась до версии {to} и сейчас запустится снова."),
-            Message::Updated { from, to } if de => format!("VoyOMSI {from} ließ sich auf diesem Computer nicht starten.\n\nDas Spiel hat sich selbst auf {to} aktualisiert und startet jetzt neu."),
-            Message::Updated { from, to } => format!("VoyOMSI {from} could not start on this computer.\n\nIt has updated itself to {to} and starts again now."),
-            Message::WentBack { from, to } if ru => format!("VoyOMSI {from} не смог запуститься на этом компьютере.\n\nИгра вернулась к версии {to}, которая здесь работала, и сейчас запустится снова. Версия {from} больше не будет установлена, только более новая."),
-            Message::WentBack { from, to } if de => format!("VoyOMSI {from} ließ sich auf diesem Computer nicht starten.\n\nDas Spiel ist zu {to} zurückgekehrt, die hier lief, und startet jetzt neu. {from} wird nicht wieder installiert, nur eine neuere Version."),
-            Message::WentBack { from, to } => format!("VoyOMSI {from} could not start on this computer.\n\nIt went back to {to}, which ran here, and starts again now. {from} will not be installed again, only a newer version."),
-            Message::ReplacedBroken { from, to, why } if ru => format!("VoyOMSI {from} отмечена разработчиками как сломанная{}.\n\nИгра заменила её версией {to} и сейчас запустится снова.", if why.is_empty() { String::new() } else { format!(": {why}") }),
-            Message::ReplacedBroken { from, to, why } if de => format!("VoyOMSI {from} ist vom Projekt als fehlerhaft gemeldet{}.\n\nDas Spiel hat sie durch {to} ersetzt und startet jetzt neu.", if why.is_empty() { String::new() } else { format!(": {why}") }),
-            Message::ReplacedBroken { from, to, why } => format!("The project lists VoyOMSI {from} as broken{}.\n\nIt was replaced by {to} and starts again now.", if why.is_empty() { String::new() } else { format!(": {why}") }),
-            Message::SafeMode { version } if ru => format!("VoyOMSI {version} не смог запуститься на этом компьютере, а обновления или прежней версии пока нет.\n\nИгра попробует запуститься в безопасном режиме (упрощённая графика, без плагинов)."),
-            Message::SafeMode { version } if de => format!("VoyOMSI {version} ließ sich auf diesem Computer nicht starten, und es gibt noch keine neuere oder frühere Version.\n\nDas Spiel versucht es jetzt im abgesicherten Modus (einfache Grafik, keine Plugins)."),
-            Message::SafeMode { version } => format!("VoyOMSI {version} could not start on this computer, and there is no newer or earlier version for it yet.\n\nIt tries once more in safe mode (simple graphics, no plugins)."),
-            Message::GiveUp { version, log } if ru => format!("VoyOMSI {version} не запускается на этом компьютере, и игра не смогла исправить это сама.\n\nСкачайте последнюю версию: {DOWNLOADS}\n\nЖурнал запуска: {log}\nЕсли сообщаете о проблеме, приложите пакет поддержки: voyomsi --export-diagnostics support.json"),
-            Message::GiveUp { version, log } if de => format!("VoyOMSI {version} startet auf diesem Computer nicht, und das Spiel konnte es nicht selbst beheben.\n\nLaden Sie die neueste Version: {DOWNLOADS}\n\nProtokoll: {log}\nFür eine Fehlermeldung: voyomsi --export-diagnostics support.json"),
-            Message::GiveUp { version, log } => format!("VoyOMSI {version} does not start on this computer, and it could not heal itself.\n\nDownload the latest version: {DOWNLOADS}\n\nThe start's log: {log}\nTo report it, attach a support package: voyomsi --export-diagnostics support.json"),
+            Message::Updated { from, to } => trf(
+                "VoyOMSI {from} could not start on this computer.\n\nIt has updated itself to {to} and starts again now.",
+                &[("from", from), ("to", to)],
+            ),
+            Message::WentBack { from, to } => trf(
+                "VoyOMSI {from} could not start on this computer.\n\nIt went back to {to}, which ran here, and starts again now. {from} will not be installed again, only a newer version.",
+                &[("from", from), ("to", to)],
+            ),
+            Message::ReplacedBroken { from, to, why } if why.is_empty() => trf(
+                "The project lists VoyOMSI {from} as broken.\n\nIt was replaced by {to} and starts again now.",
+                &[("from", from), ("to", to)],
+            ),
+            Message::ReplacedBroken { from, to, why } => trf(
+                "The project lists VoyOMSI {from} as broken: {why}.\n\nIt was replaced by {to} and starts again now.",
+                &[("from", from), ("to", to), ("why", why)],
+            ),
+            Message::SafeMode { version } => trf(
+                "VoyOMSI {version} could not start on this computer, and there is no newer or earlier version for it yet.\n\nIt tries once more in safe mode (simple graphics, no plugins).",
+                &[("version", version)],
+            ),
+            Message::GiveUp { version, log } => trf(
+                "VoyOMSI {version} does not start on this computer, and it could not heal itself.\n\nDownload the latest version: {url}\n\nThe start's log: {log}\nTo report it, attach a support package: voyomsi --export-diagnostics support.json",
+                &[("version", version), ("url", &DOWNLOADS), ("log", log)],
+            ),
         }
     }
 
@@ -66,7 +70,11 @@ pub fn show(m: &Message) {
     crate::note(&format!("message: {}", text.replace('\n', " ")));
     if let Some(file) = omsi_cfg::flags::OMSI_GUARD_DIALOG_FILE.var() {
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
             let _ = writeln!(f, "{}\n---", text);
         }
         return;
@@ -74,13 +82,124 @@ pub fn show(m: &Message) {
     platform_show(&text, m.is_final());
 }
 
+/// Ask the player a yes-or-no question (Yes, No in the settings' language); true for Yes.
+/// Where no dialog can be shown (no desktop, a test) the answer is No, except that
+/// `OMSI_GUARD_DIALOG_FILE`'s tests answer with `OMSI_GUARD_DIALOG_ANSWER=yes`.
+pub fn ask(text: &str) -> bool {
+    crate::note(&format!("question: {}", text.replace('\n', " ")));
+    if let Some(file) = omsi_cfg::flags::OMSI_GUARD_DIALOG_FILE.var() {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+        {
+            let _ = writeln!(f, "{}\n---", text);
+        }
+        return omsi_cfg::flags::OMSI_GUARD_DIALOG_ANSWER
+            .var()
+            .is_some_and(|a| a == "yes");
+    }
+    platform_ask(text)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_ask(text: &str) -> bool {
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let (no, yes) = (q(&tr("No")), q(&tr("Yes")));
+    let script = format!(
+        "set r to display dialog \"{}\" with title \"VoyOMSI\" buttons {{\"{no}\", \"{yes}\"}} default button 2 with icon caution\nbutton returned of r",
+        q(text)
+    );
+    std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == tr("Yes"))
+}
+
+#[cfg(windows)]
+fn platform_ask(text: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+    };
+    use windows::core::PCWSTR;
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let (b, t) = (wide(text), wide("VoyOMSI"));
+    // SAFETY: two NUL-terminated wide strings that live through the call
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(b.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+fn platform_ask(text: &str) -> bool {
+    let desktop =
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if !desktop {
+        eprintln!("VoyOMSI: {text}");
+        return false;
+    }
+    let (yes, no) = (trf("Yes", &[]), trf("No", &[]));
+    let zenity = std::process::Command::new("zenity")
+        .arg("--question")
+        .arg("--title=VoyOMSI")
+        .arg("--width=520")
+        .arg("--no-markup")
+        .arg(format!("--ok-label={yes}"))
+        .arg(format!("--cancel-label={no}"))
+        .arg(format!("--text={text}"))
+        .status();
+    if let Ok(s) = zenity {
+        if s.code().is_some() {
+            return s.success();
+        }
+    }
+    let kdialog = std::process::Command::new("kdialog")
+        .arg("--title")
+        .arg("VoyOMSI")
+        .arg("--yesno")
+        .arg(text)
+        .status();
+    match kdialog {
+        Ok(s) if s.code().is_some() => s.success(),
+        _ => {
+            eprintln!("VoyOMSI: {text}");
+            false
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", not(any(unix, windows))))]
+fn platform_ask(text: &str) -> bool {
+    eprintln!("VoyOMSI: {text}");
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn platform_show(text: &str, last: bool) {
-    let quoted = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let quoted = q(text);
     let script = if last {
-        format!("set r to display dialog \"{quoted}\" with title \"VoyOMSI\" buttons {{\"Close\", \"Open the download page\"}} default button 2 with icon caution\nif button returned of r is \"Open the download page\" then open location \"{DOWNLOADS}\"")
+        let (close, open) = (q(&tr("Close")), q(&tr("Open the download page")));
+        format!(
+            "set r to display dialog \"{quoted}\" with title \"VoyOMSI\" buttons {{\"{close}\", \"{open}\"}} default button 2 with icon caution\nif button returned of r is \"{open}\" then open location \"{DOWNLOADS}\""
+        )
     } else {
-        format!("display dialog \"{quoted}\" with title \"VoyOMSI\" buttons {{\"OK\"}} default button 1 giving up after 20")
+        format!(
+            "display dialog \"{quoted}\" with title \"VoyOMSI\" buttons {{\"{}\"}} default button 1 giving up after 20",
+            q(&tr("OK"))
+        )
     };
     let mut cmd = std::process::Command::new("osascript");
     cmd.arg("-e").arg(script);
@@ -93,14 +212,35 @@ fn platform_show(text: &str, last: bool) {
 
 #[cfg(windows)]
 fn platform_show(text: &str, last: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO, MessageBoxW,
+    };
     use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO};
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let body = if last { format!("{text}\n\nOpen the download page now?") } else { text.to_string() };
+    let wide = |s: &str| {
+        s.encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>()
+    };
+    let body = if last {
+        format!("{text}\n\n{}", tr("Open the download page now?"))
+    } else {
+        text.to_string()
+    };
     let (b, t) = (wide(&body), wide("VoyOMSI"));
-    let style = if last { MB_YESNO | MB_ICONWARNING } else { MB_OK | MB_ICONINFORMATION };
+    let style = if last {
+        MB_YESNO | MB_ICONWARNING
+    } else {
+        MB_OK | MB_ICONINFORMATION
+    };
     // SAFETY: two NUL-terminated wide strings that live through the call
-    let answer = unsafe { MessageBoxW(None, PCWSTR(b.as_ptr()), PCWSTR(t.as_ptr()), style | MB_SETFOREGROUND) };
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(b.as_ptr()),
+            PCWSTR(t.as_ptr()),
+            style | MB_SETFOREGROUND,
+        )
+    };
     if last && answer == IDYES {
         omsi_platform::updater::open_url(DOWNLOADS);
     }
@@ -109,8 +249,21 @@ fn platform_show(text: &str, last: bool) {
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn platform_show(text: &str, last: bool) {
     let kind = if last { "--error" } else { "--info" };
-    let shown = std::process::Command::new("zenity").arg(kind).arg("--title=VoyOMSI").arg(format!("--text={text}")).status().map(|s| s.code().is_some()).unwrap_or(false)
-        || std::process::Command::new("kdialog").arg("--title").arg("VoyOMSI").arg(if last { "--error" } else { "--msgbox" }).arg(text).status().map(|s| s.code().is_some()).unwrap_or(false);
+    let shown = std::process::Command::new("zenity")
+        .arg(kind)
+        .arg("--title=VoyOMSI")
+        .arg(format!("--text={text}"))
+        .status()
+        .map(|s| s.code().is_some())
+        .unwrap_or(false)
+        || std::process::Command::new("kdialog")
+            .arg("--title")
+            .arg("VoyOMSI")
+            .arg(if last { "--error" } else { "--msgbox" })
+            .arg(text)
+            .status()
+            .map(|s| s.code().is_some())
+            .unwrap_or(false);
     if !shown {
         eprintln!("VoyOMSI: {text}");
     }
@@ -127,21 +280,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_message_names_the_versions_in_every_language() {
+    fn every_message_names_the_versions() {
+        omsi_launcher_lib::i18n::pin_language("ENG");
         let ms = [
-            Message::Updated { from: "0.2.31".into(), to: "0.2.32".into() },
-            Message::WentBack { from: "0.2.31".into(), to: "0.2.30".into() },
-            Message::ReplacedBroken { from: "0.2.31".into(), to: "0.2.30".into(), why: "saves".into() },
-            Message::SafeMode { version: "0.2.31".into() },
-            Message::GiveUp { version: "0.2.31".into(), log: "/x/guard.log".into() },
+            Message::Updated {
+                from: "0.2.31".into(),
+                to: "0.2.32".into(),
+            },
+            Message::WentBack {
+                from: "0.2.31".into(),
+                to: "0.2.30".into(),
+            },
+            Message::ReplacedBroken {
+                from: "0.2.31".into(),
+                to: "0.2.30".into(),
+                why: "saves".into(),
+            },
+            Message::SafeMode {
+                version: "0.2.31".into(),
+            },
+            Message::GiveUp {
+                version: "0.2.31".into(),
+                log: "/x/guard.log".into(),
+            },
         ];
-        for lang in ["ENG", "DEU", "RUS", "FRA"] {
-            for m in &ms {
-                let t = m.text_in(lang);
-                assert!(t.contains("0.2.31"), "{lang}: {t}");
-            }
+        for m in &ms {
+            let t = m.text();
+            assert!(t.contains("0.2.31") && !t.contains('{'), "{t}");
         }
-        assert!(ms[4].text_in("RUS").contains(DOWNLOADS));
-        assert!(ms[0].text_in("RUS").contains("обновилась"));
+        assert!(ms[2].text().contains("saves"));
+        assert!(ms[4].text().contains(DOWNLOADS));
     }
 }

@@ -25,9 +25,12 @@ pub(crate) struct GpuCorona {
     pub(crate) dir: [f32; 4],
     /// xyz: the up axis; w: rotating mode
     pub(crate) up: [f32; 4],
-    /// x: inner cone cosine, y: z offset, z: flags
+    /// x: inner cone cosine, y: z offset, z: flags (bit 16 marks a vehicle lamp)
     pub(crate) extra: [f32; 4],
 }
+
+// Internal sprite flag, above the model's effects and the generated star flag.
+const VEHICLE_LAMP: u8 = 16;
 
 /// A point light in world space (`[maplight]`, `[interiorlight]`, headlights).
 #[derive(Debug, Clone, Copy)]
@@ -57,6 +60,20 @@ pub struct PointLight {
     /// The enhanced path lights it by a picture of its beam (`[spotlight_cookie]`, see
     /// `cookies`) within its cone, when a layer is free for the picture that frame.
     pub cookie: Option<Cookie>,
+    pub flash: bool,
+    /// A classic-picture spot with Direct3D's attenuation (the player's is vertex-lit).
+    pub d3d_spot: Option<D3dSpot>,
+}
+
+/// A classic spot's source can lie inside the bus while `PointLight::position` stays at
+/// its face for occlusion. Keep the actual source, not a setback along the beam direction:
+/// the beam need not follow the vehicle's axis, especially on slopes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct D3dSpot {
+    pub range: f32,
+    pub source: DVec3,
+    /// The player's `[spotlight]`, shaded through the camera uniform instead of the grid.
+    pub player: bool,
 }
 
 impl Default for PointLight {
@@ -74,6 +91,8 @@ impl Default for PointLight {
             shadow_owner: None,
             mode: LightMode::Both,
             cookie: None,
+            flash: false,
+            d3d_spot: None,
         }
     }
 }
@@ -133,7 +152,9 @@ pub(crate) fn smoke_sprite(p: &SmokeParticle, ro: DVec3) -> Option<GpuCorona> {
         return None;
     }
     // (drawn at 0.9 of its size, see `vs_main`)
-    if p.ground.is_some_and(|g| p.position.z + (p.size * 0.9) as f64 <= g) {
+    if p.ground
+        .is_some_and(|g| p.position.z + (p.size * 0.9) as f64 <= g)
+    {
         return None;
     }
     let (sin, cos) = p.spin.sin_cos();
@@ -143,7 +164,12 @@ pub(crate) fn smoke_sprite(p: &SmokeParticle, ro: DVec3) -> Option<GpuCorona> {
         size: p.size,
         color: [p.color[0], p.color[1], p.color[2], p.alpha.clamp(0.0, 1.0)],
         dir: [cos, sin, 0.0, 0.0],
-        up: [ground.map(|g| (g - ro.z) as f32).unwrap_or(0.0), if ground.is_some() { 1.0 } else { 0.0 }, p.z_offset.max(0.0), smoke_ground_fade(p.size)],
+        up: [
+            ground.map(|g| (g - ro.z) as f32).unwrap_or(0.0),
+            if ground.is_some() { 1.0 } else { 0.0 },
+            p.z_offset.max(0.0),
+            smoke_ground_fade(p.size),
+        ],
         extra: [-2.0, 0.0, 0.0, 3.0],
     })
 }
@@ -151,6 +177,37 @@ pub(crate) fn smoke_sprite(p: &SmokeParticle, ro: DVec3) -> Option<GpuCorona> {
 /// The light map atlas: tiles a side and pixels a tile.
 pub const LM_ATLAS_TILES: u32 = 5;
 pub const LM_TILE_PX: u32 = 256;
+
+/// The snow track field (road_snow.wgsl): texels a side, and the metres it spans before it
+/// wraps around (12.5 cm a texel), in tiles of `SNOW_TRACK_TILE` texels a side. It is a
+/// storage buffer, tile after tile, each row after row, a texel an RGBA8 word: the scene's
+/// fragment stage reads sixteen textures already, the most a device gives by default.
+pub const SNOW_TRACK_TEXELS: u32 = 2048;
+pub const SNOW_TRACK_TILE: u32 = 256;
+pub const SNOW_TRACK_SIDE: f64 = 256.0;
+/// The snow track field's buffer before the roads' snow first needs it (bytes).
+pub(crate) const SNOW_TRACK_TOKEN: u64 = 16;
+
+/// Whether this device draws the roads' built-up snow (road_snow.wgsl) - the one gate for
+/// all of it: the camera group's layout and bind group (the field, binding 20), the scene
+/// shader (road_snow_off.wgsl in its place), the field's buffer (a token one without it) and
+/// the game's side (`omsi_scene::road_snow::enabled`: no field kept, no frame's work, and
+/// the season's WinterSnowfall road textures as before). Known once the device is open.
+pub fn road_snow_supported() -> bool {
+    road_snow_supported_on(
+        gl_backend(),
+        omsi_cfg::flags::OMSI_GL_TEXTURE_UNITS.is_set(),
+        array_path(),
+    )
+}
+
+/// `road_snow_supported` on a device that is OpenGL (`gl`) or takes its layout (`gl_units`,
+/// `OMSI_GL_TEXTURE_UNITS`) and reads its arrays as `path` has them: not on OpenGL, whose
+/// sixteen texture units the scene's groups fill already and where the field might have no
+/// storage buffer to live in, nor where the fragment stage has no storage buffers at all.
+pub(crate) fn road_snow_supported_on(gl: bool, gl_units: bool, path: ArrayPath) -> bool {
+    !gl && !gl_units && path != ArrayPath::NoStorage
+}
 
 /// A light corona sprite (`[light_enh]`, `[light_enh_2]`).
 #[derive(Debug, Clone, Copy)]
@@ -188,6 +245,8 @@ pub struct Corona {
     /// towards the viewer, seen from in front of the light; the angles and the visibility
     /// travel as for a cone.
     pub halo: bool,
+    /// Exterior vehicle lamp sprite eligible for compact glow.
+    pub vehicle_lamp: bool,
 }
 
 impl Default for Corona {
@@ -208,49 +267,233 @@ impl Default for Corona {
             beam: false,
             beam_width: 0.0,
             halo: false,
+            vehicle_lamp: false,
         }
     }
 }
 
 pub(crate) const LIGHT_CELL: f32 = 25.0;
-/// Enhanced: how many street lamps cast shadows (their maps are tiles of a quarter of the
-/// shadow size under the far map), and how far from the camera a lamp's reach may end.
-pub(crate) const LAMP_SHADOWS: usize = 4;
-/// The shadow casters' lists of a frame: the near, far and close cascades, then one per
-/// street lamp's map (each lamp's own: an embedded source leaves its own fixture out).
-/// (and last the precipitation's roof map, `passes::precip_map`)
-pub(crate) const SHADOW_LISTS: usize = 4 + LAMP_SHADOWS;
-pub(crate) const PRECIP_LIST: usize = 3 + LAMP_SHADOWS;
+/// Enhanced: how far from the camera a lamp's reach may end for it to be given a shadow map.
 pub(crate) const LAMP_SHADOW_REACH: f32 = 45.0;
-/// The far map's height over its width: the lamps' tiles take the quarter under it.
-pub(crate) const FAR_MAP_ASPECT: f32 = 1.25;
 /// A lamp's shadow map looks straight down from its head over this field of view (a
 /// street lamp's light leaves it downwards, see `PointLight::housed`).
 pub(crate) const LAMP_SHADOW_FOV: f32 = 150.0;
+/// The biggest side of a lamp's tile (texels).
+pub(crate) const LAMP_TILE_MAX: u32 = 512;
 
-/// A street lamp that casts shadows this frame.
+/// How the lamps' tiles lie in the far shadow map's texture: the far cascade takes its top
+/// `shadow_size` rows, and the tiles (`LAMP_SHADOWS` of them, `cols` to a row) the rows under
+/// it. The shaders read the layout from the camera uniform (`lamp_atlas`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LampAtlas {
+    pub(crate) shadow_size: u32,
+    pub(crate) tile: u32,
+    pub(crate) cols: u32,
+    pub(crate) rows: u32,
+    /// How many tiles the rows hold: the forty-four of the world's, the vehicles' and the saloon's
+    /// lamps, or all fifty-six with the cube maps' twelve (`light_shadows` Every light).
+    pub(crate) tiles: usize,
+}
+
+impl LampAtlas {
+    /// The layout for a far map `shadow_size` texels wide, in a texture of `max_dim` texels a
+    /// side at most. The tiles are an eighth of the far map's width (so that eight lie in a row and
+    /// the fifty-six of them take seven rows: the texture is 1.875 times as high as wide, not 9
+    /// times, which 512-texel tiles made of it at 2048), at most `LAMP_TILE_MAX`; where the
+    /// texture would be too high they are made smaller, down to 64 texels, and left out when
+    /// even those do not fit. `lamps` false - the plain pictures, which do not look the lamps'
+    /// shadows up, and a phone's pipelines - leaves them out too: Vanilla and Vanilla+ keep the
+    /// far map's own 1.25 times its width.
+    pub(crate) fn new(shadow_size: u32, lamps: bool, max_dim: u32, cube: bool) -> LampAtlas {
+        // (the cube maps' tiles come last: an atlas made without them is six rows, not seven)
+        let tiles = if cube { LAMP_SHADOWS } else { CUBE_SLOTS.start };
+        let layout = |tile: u32| {
+            let cols = (shadow_size / tile).max(1);
+            LampAtlas {
+                shadow_size,
+                tile,
+                cols,
+                rows: (tiles as u32).div_ceil(cols),
+                tiles,
+            }
+        };
+        let none = LampAtlas {
+            shadow_size,
+            tile: 64,
+            cols: 1,
+            rows: 0,
+            tiles: 0,
+        };
+        if !lamps {
+            return none;
+        }
+        let mut atlas = layout((shadow_size / 8).clamp(64, LAMP_TILE_MAX));
+        while atlas.height() > max_dim && atlas.tile > 64 {
+            atlas = layout(atlas.tile / 2);
+        }
+        if atlas.height() > max_dim {
+            return none;
+        }
+        atlas
+    }
+
+    /// The texture's height (texels): the far map and the tiles under it.
+    pub(crate) fn height(&self) -> u32 {
+        self.shadow_size + self.rows * self.tile
+    }
+
+    /// The first texel (x, y) of tile `slot`.
+    pub(crate) fn origin(&self, slot: usize) -> (u32, u32) {
+        let (col, row) = (slot as u32 % self.cols, slot as u32 / self.cols);
+        (col * self.tile, self.shadow_size + row * self.tile)
+    }
+
+    /// Whether the cube maps' tiles are in it (what `light_shadows` Every light needs).
+    pub(crate) fn has_cubes(&self) -> bool {
+        self.tiles >= LAMP_SHADOWS
+    }
+
+    /// What the camera uniform's `lamp_atlas` holds: a tile's side, tiles to a row, the
+    /// texture's height and how many tiles there are.
+    pub(crate) fn uniform(&self) -> [f32; 4] {
+        [
+            self.tile as f32,
+            self.cols as f32,
+            self.height() as f32,
+            if self.rows > 0 {
+                self.tiles as f32
+            } else {
+                0.0
+            },
+        ]
+    }
+}
+
+/// A light that casts shadows this frame, with the tile of its map.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LampShadow {
-    /// Its index in the light buffer, where it is (render-origin relative) and its reach.
-    pub(crate) index: u32,
+    /// Its tile (`LampAtlas::origin`).
+    pub(crate) slot: usize,
+    /// Where it is (render-origin relative) and its reach.
     pub(crate) position: Vec3,
     pub(crate) range: f32,
     pub(crate) owner: Option<i64>,
-    /// The player's headlamps' map (`passes::headlamp_shadow`): it looks this way along the
-    /// road (level, unit) instead of down; and the vehicle they belong to, whose own parts
-    /// cast nothing into it.
+    /// A vehicle's headlamps' map (`passes::headlamp_shadow`): it looks this way along the
+    /// road (level, unit) instead of down; and the player's vehicle, whose own parts cast
+    /// nothing into the player's headlamps' map.
     pub(crate) look: Option<Vec3>,
+    /// A spot light that is no vehicle's headlamp - a floodlight, a lamp aimed at a facade or a
+    /// door: its map looks along this direction (unit) over `fov`, not down.
+    pub(crate) aim: Option<Vec3>,
     pub(crate) own: Option<passes::VehicleBox>,
+    /// The lamps of another vehicle: the parts of a vehicle the lamps stand in cast
+    /// nothing into the map.
+    pub(crate) hosts: bool,
+    /// How near its map's depth begins (m): a street lamp's head and a saloon lamp's fixture,
+    /// which the light sits in, are no shade for it.
+    pub(crate) near: f32,
+    /// How wide its map looks down (degrees): a street lamp's light leaves its head over most of
+    /// the sky below, a saloon lamp's reaches the floor, the seats and the walls under it.
+    pub(crate) fov: f32,
+    /// A lamp of the player's saloon: its map is drawn in the vehicle's own frame.
+    pub(crate) cabin: Option<Cabin>,
+    /// A saloon lamp's record in the light buffer (the first of those at its place).
+    pub(crate) index: u32,
 }
 
+/// The player's vehicle as a saloon lamp's tile sees it. The lamp looks down from the
+/// vehicle's frame, so that the tile holds the saloon as it is, whatever the bus does on the
+/// road: the seats, the handrails and the people in them stay where they are in it, and the
+/// tile is drawn again only when one of them moves.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cabin {
+    /// The vehicle's box (render-origin relative): what stands in it casts into the tile.
+    pub(crate) vehicle: passes::VehicleBox,
+    /// The world (render-origin relative) to the vehicle's frame.
+    pub(crate) to_local: Mat4,
+    /// The lamp in the vehicle's frame.
+    pub(crate) lamp: Vec3,
+}
+
+/// How far a saloon lamp's map reaches (m).
+pub(crate) const CABIN_REACH: f32 = 8.0;
+/// How near the saloon lamps' maps begin (m): the lamp's fixture and the roof lining it hangs
+/// in are within it.
+pub(crate) const CABIN_NEAR: f32 = 0.3;
+/// How wide a saloon lamp's map looks down (degrees): the floor, the seats and the walls under a
+/// lamp 2 to 3.5 m up, in a tile that is a few hundred texels, three to ten centimetres each.
+pub(crate) const CABIN_FOV: f32 = 120.0;
+
 impl LampShadow {
-    /// The shadow map's view and projection: straight down, depth 0..1 over its reach (the
-    /// headlamps' along the road, see `headlamp_view_proj`).
+    /// A light with no tile description yet but the slot: the rest to be filled in by the one
+    /// that makes it (a world lamp looks straight down, 0.1 m to its reach).
+    pub(crate) fn new(slot: usize) -> LampShadow {
+        LampShadow {
+            slot,
+            position: Vec3::ZERO,
+            range: 0.0,
+            owner: None,
+            look: None,
+            aim: None,
+            own: None,
+            hosts: false,
+            near: 0.1,
+            fov: LAMP_SHADOW_FOV,
+            cabin: None,
+            index: 0,
+        }
+    }
+
+    /// A sphere (centre, radius) that holds the reach of all of `lamps`; `None` for none.
+    pub(crate) fn union_sphere(lamps: &[LampShadow]) -> Option<(Vec3, f32)> {
+        let first = lamps.first()?;
+        let (lo, hi) = lamps
+            .iter()
+            .fold((first.position, first.position), |(lo, hi), l| {
+                (lo.min(l.position), hi.max(l.position))
+            });
+        let centre = (lo + hi) * 0.5;
+        let radius = lamps
+            .iter()
+            .map(|l| (l.position - centre).length() + l.range)
+            .fold(0.0, f32::max);
+        Some((centre, radius))
+    }
+
+    /// The shadow map's view and projection: straight down, depth 0..1 over its reach (a
+    /// vehicle's headlamps' along the road, see `headlamp_view_proj`).
     pub(crate) fn view_proj(&self) -> Mat4 {
+        if let Some(c) = &self.cabin {
+            return self.key_matrix() * c.to_local;
+        }
         if let Some(look) = self.look {
             return self.headlamp_view_proj(look);
         }
-        let proj = Mat4::perspective_rh(LAMP_SHADOW_FOV.to_radians(), 1.0, 0.1, self.range.max(1.0));
+        self.key_matrix()
+    }
+
+    /// A spot light's map: along its axis over its cone, depth 0..1 over its reach.
+    fn aim_matrix(&self, aim: Vec3) -> Mat4 {
+        let up = if aim.z.abs() > 0.98 { Vec3::Y } else { Vec3::Z };
+        Mat4::perspective_rh(self.fov.to_radians(), 1.0, self.near, self.range.max(1.0))
+            * Mat4::look_to_rh(self.position, aim, up)
+    }
+
+    /// What the tile's content is judged by: the matrix itself, but for a saloon lamp's
+    /// tile the one in the vehicle's frame, which does not change as the vehicle moves.
+    pub(crate) fn key_matrix(&self) -> Mat4 {
+        if let Some(c) = &self.cabin {
+            let proj =
+                Mat4::perspective_rh(self.fov.to_radians(), 1.0, self.near, self.range.max(1.0));
+            return proj * Mat4::look_to_rh(c.lamp, -Vec3::Z, Vec3::Y);
+        }
+        if let Some(aim) = self.aim {
+            return self.aim_matrix(aim);
+        }
+        if let Some(look) = self.look {
+            return self.headlamp_view_proj(look);
+        }
+        let proj = Mat4::perspective_rh(self.fov.to_radians(), 1.0, self.near, self.range.max(1.0));
         let view = Mat4::look_to_rh(self.position, -Vec3::Z, Vec3::Y);
         proj * view
     }
@@ -268,7 +511,10 @@ pub(crate) const VANILLA_CELL_CAP: usize = 8;
 fn cell_strength(intensity: f32, color: [f32; 3], r: f32, d2: f32) -> f32 {
     let r0 = r * 0.125;
     let d = d2.sqrt();
-    intensity * (color[0] + color[1] + color[2]) * (r0 * r0 / d2.max(0.01)).min(1.0) * (1.0 - d / r.max(0.01)).max(0.0)
+    intensity
+        * (color[0] + color[1] + color[2])
+        * (r0 * r0 / d2.max(0.01)).min(1.0)
+        * (1.0 - d / r.max(0.01)).max(0.0)
 }
 
 /// Does this path draw the light? (See `Renderer::prepare_lights`.)
@@ -281,6 +527,15 @@ pub(crate) fn drawn_by(l: &PointLight, enhanced: bool) -> bool {
             } else {
                 LightMode::Enhanced
             }
+}
+
+/// A light that `point_lights` applies even where `map_k` is 0: a spot (`dir.w >= -1.5`,
+/// whose cone factor replaces the map's share), or a non-housed vanilla point, the classic
+/// headlight stand-in (`dir.x = 1`, `dir.w = -2`). A road light-mapped in the classic picture
+/// takes none of the map's lamps, so these go first in every cell and the shader can stop at
+/// the first lamp that does take `map_k` (#3723, `06_lights.wgsl`).
+fn classic_road_light(l: &PointLight) -> bool {
+    l.direction.length_squared() > 1e-6 || (l.mode == LightMode::Vanilla && !l.housed)
 }
 
 /// A light as the shaders read it, at `p` relative to the render origin.
@@ -303,11 +558,22 @@ pub(crate) fn gpu_light(l: &PointLight, p: Vec3) -> GpuPointLight {
     } else {
         l.radius
     };
+    // A Direct3D spot's declared range; negative for the player's, shaded through the
+    // camera uniform instead of the grid. Other spots use `position` as their source.
+    let extra = match l.d3d_spot.filter(|_| spot && l.mode == LightMode::Vanilla) {
+        Some(s) => [
+            l.cone[0],
+            0.0,
+            if s.player { -s.range } else { s.range },
+            l.radius,
+        ],
+        None => [l.cone[0], l.core, l.beam, l.radius],
+    };
     GpuPointLight {
         pos: [p.x, p.y, p.z, vanilla_radius],
         color: [l.color[0], l.color[1], l.color[2], l.intensity],
         dir,
-        extra: [l.cone[0], l.core, l.beam, l.radius],
+        extra,
     }
 }
 
@@ -320,10 +586,19 @@ impl Renderer {
     /// by, whose radius it reads as 0, and the mirrors show no headlight pools. The three
     /// stand-in points stay out of it, or a street full of cars would fill the grid cells'
     /// sixteen places before the street lamps got theirs.
-    pub(crate) fn prepare_lights(&self, scene: &mut Scene, cam_rel: Vec3, enhanced: bool, lamp_shadows: bool, own: Option<&(DVec3, f64, [f32; 6])>) -> ([f32; 4], Vec<LampShadow>) {
-        // the street lamps that get a shadow map: the few lighting the camera's
-        // surroundings most (by their strength over the distance)
-        let mut chosen: Vec<(f32, LampShadow, [i64; 3])> = Vec::new();
+    pub(crate) fn prepare_lights(
+        &self,
+        scene: &mut Scene,
+        eye: &LightEye,
+        enhanced: bool,
+        lamp_shadows: bool,
+    ) -> ([f32; 4], Vec<LampShadow>) {
+        // the lights that get a shadow map: the world's lamps lighting the camera's
+        // surroundings most (by their strength over the distance), as many as there are
+        // tiles, the headlamps of the vehicles in front of the camera and the lamps of the
+        // player's saloon (see `lamp_tiles`)
+        let mut wants = TileWants::default();
+        let cam_rel = eye.cam_rel;
         let ro = scene.render_origin;
         let side = LIGHT_GRID_SIDE;
         let half = side as f32 * LIGHT_CELL * 0.5;
@@ -340,8 +615,10 @@ impl Renderer {
             gpu_lights.push(gpu_light(l, (l.position - ro).as_vec3()));
         }
         // (the player's headlamps, which share a map of their own: see `passes::headlamp_shadow`)
-        let own = own.filter(|_| lamp_shadows && enhanced).map(|b| passes::VehicleBox::new(b, ro));
-        let mut own_lamps: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        let own = eye
+            .vehicle
+            .filter(|_| lamp_shadows && enhanced && eye.level > 0)
+            .map(|(b, _)| passes::VehicleBox::new(b, ro));
         self.lights.cookies.begin_frame();
         // The grid is made in a room kept all unused but for the cells the last one filled,
         // which are cleared first: half a megabyte set and compared twice a frame (the
@@ -363,9 +640,40 @@ impl Renderer {
         counts.resize(cells, 0);
         let mut strength = std::mem::take(&mut scene.grid_strength);
         strength.resize(cells * LIGHT_CELL_CAP, 0.0);
-        let cap = if enhanced { LIGHT_CELL_CAP } else { VANILLA_CELL_CAP };
+        let cap = if enhanced {
+            LIGHT_CELL_CAP
+        } else {
+            VANILLA_CELL_CAP
+        };
         let squares = omsi_cfg::flags::OMSI_LIGHT_GRID_SQUARES.is_set();
-        for l in &scene.lights {
+        // The classic shader walks a cell until an empty slot. A light-mapped road takes no
+        // light from the map's lamps, so it can stop at the first one - but spots and the
+        // classic headlight stand-ins still light it. Keep the two groups in their
+        // camera-distance order within themselves (stable partition), and use that order both
+        // for the GPU list and for the grid's indices.
+        let mut order = Vec::with_capacity(scene.lights.len());
+        let mut map_lamps = Vec::new();
+        for (i, l) in scene.lights.iter().enumerate() {
+            if classic_road_light(l) {
+                order.push(i);
+            } else {
+                map_lamps.push(i);
+            }
+        }
+        let road_light_inputs = order.len();
+        order.extend(map_lamps);
+        let mut road_light_end = 0u32;
+        let mut replaced_cells: Vec<usize> = Vec::new();
+        // a full cell's weakest slot (the first of equals), kept so a light that does not
+        // beat it is turned away without a look through the cell
+        let mut weakest = vec![0u8; cells];
+        let weakest_of = |strength: &[f32], base: usize| {
+            (0..cap)
+                .min_by(|&a, &b| strength[base + a].total_cmp(&strength[base + b]))
+                .unwrap() as u8
+        };
+        for (pos, &i) in order.iter().enumerate() {
+            let l = &scene.lights[i];
             // Every light the grid reaches is in the list, the other path's too (a headlight
             // is three points for the plain shader and one spot for the enhanced): only the
             // grid tells which a path draws. The window's Enhanced picture and its plainly
@@ -384,6 +692,9 @@ impl Renderer {
             }
             let idx = gpu_lights.len() as u32;
             gpu_lights.push(gpu_light(l, p));
+            if pos < road_light_inputs {
+                road_light_end = gpu_lights.len() as u32;
+            }
             if !drawn_by(l, enhanced) {
                 continue;
             }
@@ -393,30 +704,25 @@ impl Renderer {
             // and 16 more for one of the player's headlamps, which read their shared map
             // (see `passes::headlamp_shadow`, enhanced.wgsl `light_marks`).
             let mut marks = 0.0;
-            if let Some(layer) = l.cookie.filter(|_| enhanced && l.mode == LightMode::Enhanced).and_then(|c| self.lights.cookies.layer(&c)) {
+            if let Some(layer) = l
+                .cookie
+                .filter(|_| enhanced && l.mode == LightMode::Enhanced)
+                .and_then(|c| self.lights.cookies.layer(&c))
+            {
                 marks += 1.0 + layer as f32;
             }
-            if own.as_ref().is_some_and(|b| passes::own_headlamp(l, p, b)) {
+            let is_own = own.as_ref().is_some_and(|b| passes::own_headlamp(l, p, b));
+            if is_own {
                 marks += 16.0;
-                own_lamps.push((p, l.direction, l.radius));
+                wants.own_headlamp(idx, p, l);
+            }
+            // The lights that cast shadows (Enhanced): see `TileWants::consider`.
+            if enhanced && l.intensity > 0.0 && l.mode != LightMode::Vanilla && !is_own {
+                marks += wants.consider(&scene.lamp_slots, eye, l, p, idx, lamp_shadows);
             }
             if marks > 0.0 {
                 if let Some(g) = gpu_lights.last_mut() {
                     g.pos[3] = -marks;
-                }
-            }
-            if lamp_shadows && enhanced && l.housed && l.intensity > 0.0 {
-                let d = (p - cam_rel).length();
-                if d < l.radius + LAMP_SHADOW_REACH {
-                    let mut score = l.intensity * (l.color[0] + l.color[1] + l.color[2]) * l.core * l.core / (d * d + 25.0);
-                    // (a lamp that had a map keeps it until another is clearly stronger: the
-                    // set changing with every metre the camera moved switched shadows on and
-                    // off between lamps that light the view about alike, #1613)
-                    let key = l.position.to_array().map(|c| (c * 100.0).round() as i64);
-                    if scene.lamp_shadow_last.contains(&key) {
-                        score *= 1.6;
-                    }
-                    chosen.push((score, LampShadow { index: idx, position: p, range: l.radius, owner: l.shadow_owner, look: None, own: None }, key));
                 }
             }
             for y in (y0.max(0.0) as usize)..=(y1.min(side as f32 - 1.0) as usize) {
@@ -425,8 +731,14 @@ impl Renderer {
                     let n = counts[cell] as usize;
                     // (its light at the cell's middle, or at its nearest point when the
                     // light stands in the cell)
-                    let cx = (origin[0] + (x as f32 + 0.5) * LIGHT_CELL - p.x).abs().max(0.0) - LIGHT_CELL * 0.5;
-                    let cy = (origin[1] + (y as f32 + 0.5) * LIGHT_CELL - p.y).abs().max(0.0) - LIGHT_CELL * 0.5;
+                    let cx = (origin[0] + (x as f32 + 0.5) * LIGHT_CELL - p.x)
+                        .abs()
+                        .max(0.0)
+                        - LIGHT_CELL * 0.5;
+                    let cy = (origin[1] + (y as f32 + 0.5) * LIGHT_CELL - p.y)
+                        .abs()
+                        .max(0.0)
+                        - LIGHT_CELL * 0.5;
                     let d2 = cx.max(0.0).powi(2) + cy.max(0.0).powi(2);
                     if d2 >= l.radius * l.radius && !squares {
                         continue;
@@ -435,8 +747,20 @@ impl Renderer {
                     // own light, which Omsi.exe gives a light of its own; past half the cell,
                     // a junction full of traffic would leave its street lamps out)
                     let base = cell * LIGHT_CELL_CAP;
-                    let spot = l.direction.length_squared() > 1e-6;
-                    let s = if spot && strength[base..base + n].iter().filter(|&&x| x == f32::MAX).count() < cap / 2 { f32::MAX } else { cell_strength(l.intensity, l.color, l.radius, d2) };
+                    // A vehicle's light keeps its place ahead of the map's lamps: they cannot
+                    // push it past the point where the classic shader stops for a road.
+                    let spot = l.direction.length_squared() > 1e-6 || classic_road_light(l);
+                    let s = if spot
+                        && strength[base..base + n]
+                            .iter()
+                            .filter(|&&x| x == f32::MAX)
+                            .count()
+                            < cap / 2
+                    {
+                        f32::MAX
+                    } else {
+                        cell_strength(l.intensity, l.color, l.radius, d2)
+                    };
                     if n < cap {
                         if n == 0 {
                             scene.grid_filled.push(cell as u32);
@@ -444,18 +768,57 @@ impl Renderer {
                         grid[base + n] = idx;
                         strength[base + n] = s;
                         counts[cell] += 1;
-                    } else if let Some(weakest) = (0..cap).min_by(|&a, &b| strength[base + a].total_cmp(&strength[base + b])).filter(|&k| strength[base + k] < s) {
+                        if n + 1 == cap {
+                            weakest[cell] = weakest_of(&strength, base);
+                        }
+                    } else if strength[base + weakest[cell] as usize] < s {
                         // a full cell keeps the lights that light it most, not the first ones
-                        grid[base + weakest] = idx;
-                        strength[base + weakest] = s;
+                        let k = weakest[cell] as usize;
+                        grid[base + k] = idx;
+                        strength[base + k] = s;
+                        weakest[cell] = weakest_of(&strength, base);
+                        replaced_cells.push(cell);
                     } else if omsi_cfg::flags::OMSI_DEBUG_LIGHT_GRID.is_set() {
-                        log::info!("light grid: cell ({x}, {y}) full, light at ({:.1}, {:.1}) radius {:.0} {} left out", p.x, p.y, l.radius, if l.direction.length_squared() > 0.5 { "spot" } else { "point" });
+                        log::info!(
+                            "light grid: cell ({x}, {y}) full, light at ({:.1}, {:.1}) radius {:.0} {} left out",
+                            p.x,
+                            p.y,
+                            l.radius,
+                            if l.direction.length_squared() > 0.5 {
+                                "spot"
+                            } else {
+                                "point"
+                            }
+                        );
                     }
                 }
             }
         }
+        replaced_cells.sort_unstable();
+        replaced_cells.dedup();
+        for cell in replaced_cells {
+            let base = cell * LIGHT_CELL_CAP;
+            let n = counts[cell] as usize;
+            // Re-partition surviving entries so classic_road_lights (< road_light_end) stay
+            // ahead of map lamps even after an in-place eviction.
+            grid[base..base + n].sort_by_key(|&g| g >= road_light_end);
+        }
+        let tiles = if lamp_shadows && enhanced {
+            wants.tiles(scene, eye, own, &mut gpu_lights)
+        } else {
+            Vec::new()
+        };
         // (the beams' pictures the lamps found layers for, after the lights: see `cookies`)
         self.lights.cookies.append(&mut gpu_lights);
+        scene.grid_counts = counts;
+        scene.grid_strength = strength;
+        self.send_lights(scene, gpu_lights, grid);
+        ([origin[0], origin[1], LIGHT_CELL, side as f32], tiles)
+    }
+
+    /// Send the frame's lights and their grid to the GPU: only what differs from what the
+    /// buffers hold is written (most lights and most cells stand still).
+    fn send_lights(&self, scene: &mut Scene, mut gpu_lights: Vec<GpuPointLight>, grid: Vec<u32>) {
         if gpu_lights.is_empty() {
             gpu_lights.push(GpuPointLight {
                 pos: [0.0; 4],
@@ -464,19 +827,30 @@ impl Renderer {
                 extra: [0.0; 4],
             });
         }
-        scene.grid_counts = counts;
-        scene.grid_strength = strength;
         let lbytes: &[u8] = bytemuck::cast_slice(&gpu_lights);
+        let cells = LIGHT_GRID_SIDE * LIGHT_GRID_SIDE;
         let mut rebuilt = false;
         match &scene.light_buf {
             Some(b) if b.size() >= lbytes.len() as u64 => {
                 // (only the lights from the first that changed to the last: most stand still)
                 let unit = std::mem::size_of::<GpuPointLight>();
                 let old = &scene.last_lights;
-                let first = (0..lbytes.len() / unit).find(|k| old.get(k * unit..(k + 1) * unit) != Some(&lbytes[k * unit..(k + 1) * unit]));
+                let first = (0..lbytes.len() / unit).find(|k| {
+                    old.get(k * unit..(k + 1) * unit) != Some(&lbytes[k * unit..(k + 1) * unit])
+                });
                 if let Some(first) = first {
-                    let last = (first..lbytes.len() / unit).rev().find(|k| old.get(k * unit..(k + 1) * unit) != Some(&lbytes[k * unit..(k + 1) * unit])).unwrap_or(first);
-                    b.write(&self.queue, (first * unit) as u64, &lbytes[first * unit..(last + 1) * unit]);
+                    let last = (first..lbytes.len() / unit)
+                        .rev()
+                        .find(|k| {
+                            old.get(k * unit..(k + 1) * unit)
+                                != Some(&lbytes[k * unit..(k + 1) * unit])
+                        })
+                        .unwrap_or(first);
+                    b.write(
+                        &self.queue,
+                        (first * unit) as u64,
+                        &lbytes[first * unit..(last + 1) * unit],
+                    );
                 }
             }
             _ => {
@@ -488,7 +862,13 @@ impl Renderer {
             }
         }
         if scene.grid_buf.is_none() || scene.last_grid.len() != grid.len() {
-            let b = GpuArray::new(&self.device, "light grid", (grid.len() * 4) as u64, 4, false);
+            let b = GpuArray::new(
+                &self.device,
+                "light grid",
+                (grid.len() * 4) as u64,
+                4,
+                false,
+            );
             b.write(&self.queue, 0, bytemuck::cast_slice(&grid));
             scene.grid_buf = Some(b);
             scene.last_grid.clone_from(&grid);
@@ -522,7 +902,11 @@ impl Renderer {
             }
             for (a, z) in runs {
                 let r = a * LIGHT_CELL_CAP..z * LIGHT_CELL_CAP;
-                b.write(&self.queue, (r.start * 4) as u64, bytemuck::cast_slice(&scene.last_grid[r]));
+                b.write(
+                    &self.queue,
+                    (r.start * 4) as u64,
+                    bytemuck::cast_slice(&scene.last_grid[r]),
+                );
             }
             scene.grid_marks = marks;
             scene.grid_sent.clone_from(&scene.grid_filled);
@@ -533,16 +917,6 @@ impl Renderer {
         if rebuilt {
             self.rebuild_camera_bind_group(scene);
         }
-        chosen.sort_by(|a, b| b.0.total_cmp(&a.0));
-        // (the headlamps' map, when there is one, takes the last tile: they light the road
-        // the driver looks along, nearer than any street lamp)
-        let headlamps = own.and_then(|b| passes::headlamp_shadow(&own_lamps, b, cam_rel));
-        chosen.truncate(LAMP_SHADOWS - usize::from(headlamps.is_some()));
-        if lamp_shadows && enhanced {
-            scene.lamp_shadow_last = chosen.iter().map(|c| c.2).collect();
-        }
-        let lamps = chosen.into_iter().map(|c| c.1).chain(headlamps).collect();
-        ([origin[0], origin[1], LIGHT_CELL, side as f32], lamps)
     }
 
     /// Upload this frame's smoke particles, farthest first (they are blended over each other).
@@ -554,12 +928,9 @@ impl Renderer {
         // the same keys gives the same order)
         let (mut sprites, mut order, mut data) = std::mem::take(&mut scene.smoke_scratch);
         sprites.clear();
-        sprites.extend(
-            scene
-                .smoke
-                .iter()
-                .filter_map(|p| smoke_sprite(p, ro).map(|g| (-(p.position - eye).length_squared(), g))),
-        );
+        sprites.extend(scene.smoke.iter().filter_map(|p| {
+            smoke_sprite(p, ro).map(|g| (-(p.position - eye).length_squared(), g))
+        }));
         order.clear();
         order.extend(sprites.iter().enumerate().map(|(i, (d, _))| (*d, i as u32)));
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -615,10 +986,63 @@ impl Renderer {
             }
         }
         self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &self.lights.lm_atlas, mip_level: 0, origin: wgpu::Origin3d { x: slot.0 * LM_TILE_PX, y: slot.1 * LM_TILE_PX, z: 0 }, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.lights.lm_atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: slot.0 * LM_TILE_PX,
+                    y: slot.1 * LM_TILE_PX,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
             &px,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(LM_TILE_PX * 4), rows_per_image: None },
-            wgpu::Extent3d { width: LM_TILE_PX, height: LM_TILE_PX, depth_or_array_layers: 1 },
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LM_TILE_PX * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: LM_TILE_PX,
+                height: LM_TILE_PX,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Write whole rows of a tile of the snow track field (road_snow.wgsl): tile `tile`
+    /// (column + row * tiles a side), its rows from `row` on, `rgba` holding them (each
+    /// `SNOW_TRACK_TILE` texels of 4 bytes; rows along world y, see the shader).
+    pub fn set_snow_track_rows(&self, tile: u32, row: u32, rgba: &[u8]) {
+        if !road_snow_supported() {
+            return; // (a token buffer: see `road_snow_supported`)
+        }
+        let per_side = SNOW_TRACK_TEXELS / SNOW_TRACK_TILE;
+        let row_bytes = (SNOW_TRACK_TILE * 4) as usize;
+        let rows = (rgba.len() / row_bytes) as u32;
+        if tile >= per_side * per_side || rows == 0 || row + rows > SNOW_TRACK_TILE {
+            return;
+        }
+        let offset = ((tile * SNOW_TRACK_TILE + row) * SNOW_TRACK_TILE * 4) as u64;
+        // (the field made the first time the roads' snow has something for it: a session
+        // without snow keeps the token, 16 MB of the card less)
+        let full = SNOW_TRACK_TEXELS as u64 * SNOW_TRACK_TEXELS as u64 * 4;
+        if self.lights.snow_track.borrow().size() < full {
+            *self.lights.snow_track.borrow_mut() =
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("snow track field"),
+                    size: full,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            self.lights
+                .snow_track_made
+                .set(self.lights.snow_track_made.get() + 1);
+        }
+        self.queue.write_buffer(
+            &self.lights.snow_track.borrow(),
+            offset,
+            &rgba[..rows as usize * row_bytes],
         );
     }
 
@@ -635,8 +1059,14 @@ impl Renderer {
             label: Some("corona picture"),
             layout: &self.lights.corona_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.lights.corona_sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&t.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.lights.corona_sampler),
+                },
             ],
         });
         let i = id as usize;
@@ -672,8 +1102,14 @@ impl Renderer {
             label: Some("smoke"),
             layout: &self.lights.corona_layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.lights.corona_sampler) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&t.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.lights.corona_sampler),
+                },
             ],
         });
     }
@@ -681,20 +1117,35 @@ impl Renderer {
     /// Upload this frame's coronas.
     /// `cab`: the box of the vehicle the camera is in, whose own flares Omsi.exe draws
     /// after the vehicle (0x6f0a2c -> 0x6f07bc), the others before it (0x6f0400/0x6f0418).
-    pub(crate) fn prepare_coronas(&self, scene: &mut Scene, night: f32, cab: Option<&(DVec3, f64, [f32; 6])>) {
+    pub(crate) fn prepare_coronas(
+        &self,
+        scene: &mut Scene,
+        night: f32,
+        cab: Option<&(DVec3, f64, [f32; 6])>,
+    ) {
         let ro = scene.render_origin;
         // (its lamps sit on the skin of its box: half a metre round it is the vehicle's)
         let cab = cab.map(|&(o, h, mut bb)| {
             for v in &mut bb[..3] {
                 *v += 1.0;
             }
-            (o, h, bb)
+            (o, (h as f32).to_radians().sin_cos(), bb)
         });
-        let late = |c: &Corona| cab.as_ref().is_some_and(|b| point_in_vehicle_box(c.position, b));
-        let mut order: Vec<(bool, &Corona)> = scene.coronas.iter().filter(|c| c.brightness > 0.001).map(|c| (late(c), c)).collect();
-        order.sort_by_key(|(l, c)| (*l, c.texture));
+        let late = |c: &Corona| {
+            cab.as_ref()
+                .is_some_and(|(o, sc, bb)| point_in_turned_box(c.position, *o, *sc, bb))
+        };
+        // (the sort key taken once: a rainy day lights some 4 000 of them)
+        let mut order: Vec<(u32, &Corona)> = scene
+            .coronas
+            .iter()
+            .filter(|c| c.brightness > 0.001)
+            .map(|c| ((late(c) as u32) << 16 | c.texture as u32, c))
+            .collect();
+        order.sort_by_key(|e| e.0);
         let mut runs: Vec<(u16, u32, u32, bool)> = Vec::new();
-        for (k, &(l, c)) in order.iter().enumerate() {
+        for (k, &(key, c)) in order.iter().enumerate() {
+            let l = key >> 16 != 0;
             match runs.last_mut() {
                 Some(r) if r.0 == c.texture && r.3 == l => r.2 += 1,
                 _ => runs.push((c.texture, k as u32, 1, l)),
@@ -702,7 +1153,13 @@ impl Renderer {
         }
         let order: Vec<&Corona> = order.into_iter().map(|(_, c)| c).collect();
         if omsi_cfg::flags::OMSI_DEBUG_CONES.is_set() {
-            log::info!("coronas: {} in {} runs {:?}, {} beams", order.len(), runs.len(), runs, order.iter().filter(|c| c.beam).count());
+            log::info!(
+                "coronas: {} in {} runs {:?}, {} beams",
+                order.len(),
+                runs.len(),
+                runs,
+                order.iter().filter(|c| c.beam).count()
+            );
         }
         scene.corona_runs = runs;
         let data: Vec<GpuCorona> = order
@@ -718,13 +1175,29 @@ impl Renderer {
                     // brightness (the shader takes the viewing angle and clamps it to 1)
                     c.brightness * (night * night + 0.8) * 0.6
                 };
+                let flags = c.flags | if c.vehicle_lamp { VEHICLE_LAMP } else { 0 };
                 GpuCorona {
                     pos: p.to_array(),
                     size: c.size,
                     color: [c.color[0], c.color[1], c.color[2], b],
                     dir: [c.direction.x, c.direction.y, c.direction.z, c.cone_cos],
                     up: [c.up.x, c.up.y, c.up.z, c.rotating as f32],
-                    extra: [c.inner_cos, if c.beam || c.halo { c.beam_width } else { c.z_offset }, c.flags as f32, if c.beam { 1.0 } else if c.halo { 2.0 } else { 0.0 }],
+                    extra: [
+                        c.inner_cos,
+                        if c.beam || c.halo {
+                            c.beam_width
+                        } else {
+                            c.z_offset
+                        },
+                        flags as f32,
+                        if c.beam {
+                            1.0
+                        } else if c.halo {
+                            2.0
+                        } else {
+                            0.0
+                        },
+                    ],
                 }
             })
             .collect();
@@ -735,23 +1208,30 @@ impl Renderer {
         let bytes: &[u8] = bytemuck::cast_slice(&data);
         match &scene.corona_buf {
             Some(b) if b.size() as usize >= bytes.len() => {
-                if scene.corona_sent != bytes {
-                    self.queue.write_buffer(b, 0, bytes);
+                if bytemuck::cast_slice::<GpuCorona, u8>(&scene.corona_sent) == bytes {
+                    return;
                 }
+                self.queue.write_buffer(b, 0, bytes);
             }
             _ => {
                 let b = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("coronas"),
                     size: (bytes.len() * 2) as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    // (read as a storage buffer too, by the glare's sight test)
+                    usage: wgpu::BufferUsages::VERTEX
+                        | wgpu::BufferUsages::COPY_DST
+                        | if glare_sight_supported() {
+                            wgpu::BufferUsages::STORAGE
+                        } else {
+                            wgpu::BufferUsages::empty()
+                        },
                     mapped_at_creation: false,
                 });
                 self.queue.write_buffer(&b, 0, bytes);
                 scene.corona_buf = Some(b);
             }
         }
-        scene.corona_sent.clear();
-        scene.corona_sent.extend_from_slice(bytes);
+        scene.corona_sent = data;
     }
 }
 
@@ -776,15 +1256,139 @@ pub(crate) struct LightRes {
     pub(crate) cookies: cookies::CookieAtlas,
     pub(crate) corona_layout: wgpu::BindGroupLayout,
     pub(crate) corona_sampler: wgpu::Sampler,
+    /// The corona pipelines' group 2 (`GlareSight`) and its one-texel stand-in.
+    pub(crate) glare_sight_layout: wgpu::BindGroupLayout,
+    pub(crate) glare_sight_none: wgpu::BindGroup,
     /// Enhanced: the lamps' light the fog scatters, added over the drawn picture (none on
     /// OpenGL and without storage buffers), its bind group layout and parameters.
     pub(crate) fog_lamps_pipeline: Option<[wgpu::RenderPipeline; 2]>,
     pub(crate) fog_lamps_layout: wgpu::BindGroupLayout,
     pub(crate) fog_lamps_buf: wgpu::Buffer,
+    /// Enhanced: the volumetric fog (`vol_fog`; none where its pipelines cannot be made).
+    pub(crate) vol_fog: Option<crate::vol_fog::VolFog>,
     /// The tile light maps (`.map.LM.bmp`) of the 5x5 tiles around the camera, north up, and
     /// where that square lies (world x, y of its south-west corner, its side in metres).
     pub(crate) lm_atlas: wgpu::Texture,
     pub(crate) lm_atlas_view: wgpu::TextureView,
     pub(crate) lm_uniform: wgpu::Buffer,
     pub(crate) lm_place: std::cell::Cell<(f64, f64, f64)>,
+    /// The snow track field around the camera (road_snow.wgsl) and its place and state: a
+    /// token until the roads' snow first sends it rows, the field from then on, and how many
+    /// times it was made (a scene's camera bind group is made again when it changes).
+    pub(crate) snow_track: std::cell::RefCell<wgpu::Buffer>,
+    pub(crate) snow_track_made: std::cell::Cell<u32>,
+    pub(crate) snow_track_uniform: wgpu::Buffer,
+}
+
+#[cfg(test)]
+mod road_snow_gate_tests {
+    use super::*;
+
+    /// The roads' built-up snow is drawn only where the device can read its field: never
+    /// on OpenGL nor on its layout, nor without storage buffers in the fragment stage.
+    #[test]
+    fn the_road_snow_gate_leaves_out_opengl_and_devices_without_storage() {
+        for path in [
+            ArrayPath::Storage,
+            ArrayPath::VertexTextures,
+            ArrayPath::NoStorage,
+        ] {
+            assert!(
+                !road_snow_supported_on(true, false, path),
+                "{path:?} on OpenGL"
+            );
+            assert!(
+                !road_snow_supported_on(false, true, path),
+                "{path:?} with OMSI_GL_TEXTURE_UNITS"
+            );
+            assert_eq!(
+                road_snow_supported_on(false, false, path),
+                path != ArrayPath::NoStorage,
+                "{path:?}"
+            );
+        }
+    }
+
+    /// The fallback: the OpenGL scene module takes road_snow_off.wgsl and reads nothing of
+    /// the field, the supported one road_snow.wgsl and the field (binding 20); and the camera
+    /// group's layout holds the field exactly when the gate says it is drawn, so the shader
+    /// and the layout never disagree.
+    #[test]
+    fn the_scene_shader_and_the_layout_follow_the_road_snow_gate() {
+        let gl = crate::shaders::scene_shader_text(true);
+        assert!(
+            !gl.contains("snow_track_px") && !gl.contains("@binding(20)"),
+            "the OpenGL module reads the field"
+        );
+        assert!(
+            gl.contains("fn road_snow_dynamic()") && !gl.contains("snow_track.state"),
+            "the OpenGL module draws the built-up snow"
+        );
+        let native = crate::shaders::scene_shader_text(false);
+        assert_eq!(
+            native.contains("@group(0) @binding(20) var<storage, read> snow_track_px"),
+            road_snow_supported()
+        );
+        for path in [
+            ArrayPath::Storage,
+            ArrayPath::VertexTextures,
+            ArrayPath::NoStorage,
+        ] {
+            let has_field = camera_layout_entries(path, false)
+                .iter()
+                .any(|e| e.binding == 20);
+            assert_eq!(has_field, road_snow_supported(), "{path:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::*;
+
+    /// The tiles are an eighth of the far map's width, fifty-six of them in seven rows, and take
+    /// no more of the texture than 1.875 times the far map's width in all.
+    #[test]
+    fn the_lamp_tiles_take_seven_rows_of_an_eighth() {
+        for (size, tile) in [(1024, 128), (2048, 256), (4096, 512), (8192, 512)] {
+            let a = LampAtlas::new(size, true, 16384, true);
+            assert_eq!((a.tile, a.cols), (tile, size / tile), "{size}");
+            assert_eq!(a.rows, if size == 8192 { 4 } else { 7 }, "{size}");
+            let last = a.origin(LAMP_SHADOWS - 1);
+            assert!(
+                last.0 + a.tile <= size && last.1 + a.tile <= a.height(),
+                "{size}: the last tile lies in the texture"
+            );
+        }
+        let a = LampAtlas::new(2048, true, 16384, true);
+        assert_eq!(a.height(), 2048 + 7 * 256);
+        assert_eq!(a.uniform(), [256.0, 8.0, 3840.0, LAMP_SHADOWS as f32]);
+        // without the cube maps' tiles - light_shadows off or street - it is the six rows of before
+        let a = LampAtlas::new(2048, true, 16384, false);
+        assert_eq!(
+            (a.rows, a.height(), a.has_cubes()),
+            (6, 2048 + 6 * 256, false)
+        );
+        assert_eq!(a.uniform(), [256.0, 8.0, 3584.0, CUBE_SLOTS.start as f32]);
+    }
+
+    /// Vanilla and Vanilla+ have no tiles (the far map keeps its own height), a texture too low
+    /// for them gets smaller tiles, and one too low for the smallest none.
+    #[test]
+    fn the_atlas_fits_the_texture_or_leaves_the_tiles_out() {
+        let plain = LampAtlas::new(2048, false, 16384, true);
+        assert_eq!(
+            (plain.rows, plain.height(), plain.uniform()[3]),
+            (0, 2048, 0.0)
+        );
+        let low = LampAtlas::new(2048, true, 2600, true);
+        assert!(
+            low.rows > 0 && low.height() <= 2600 && low.tile < 256,
+            "{low:?}"
+        );
+        let none = LampAtlas::new(2048, true, 2048, true);
+        assert_eq!((none.rows, none.uniform()[3]), (0, 0.0));
+        // a device that reads 4096 texels at most: the far map is 2048 wide there (see `open`)
+        assert!(LampAtlas::new(2048, true, 4096, true).height() <= 4096);
+    }
 }

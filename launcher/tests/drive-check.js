@@ -1,5 +1,11 @@
+import { html, render } from '../ui/vendor/preact-htm.js';
+import { hostLaunchStaysOnDrive } from './drive-mode-check.js';
+import { Tours } from '../ui/js/pages/drive-duty.js';
+import { BusPicker, favKey } from '../ui/js/pages/bus-picker.js';
+import { MapPicker } from '../ui/js/pages/map-picker.js';
+import { continueIsPrimary } from '../ui/js/pages/drive-classic.js';
 import { S, set, remember } from '../ui/js/store.js';
-import { applyTheme, choose, LAUNCHER_LAYOUTS } from '../ui/js/data.js';
+import { applyTheme, choose, curTour, duty, resolveTour, transportRefusal, CHOICE_DEFAULTS, LAUNCHER_LAYOUTS } from '../ui/js/data.js';
 
 const OPTIONS = {
   Map: () => one('.page-drive .map-row'),
@@ -34,7 +40,7 @@ const OPTIONS = {
   'Timetable buses': () => text(/^Timetable buses$/),
   'Bus ready to go': () => text(/^Bus ready to go$/),
   'Start on foot': () => text(/^Start on foot$/),
-  Start: () => labelled(/^(Start the duty|Start driving)$/),
+  Start: () => labelled(/^(Start the duty|Start driving|Host and drive|Join and drive)$/),
   'Continue a save': () => labelled(/^Continue$/),
   'Command line': () => text(/^Show the command line$/),
 };
@@ -248,6 +254,12 @@ async function exercise(where) {
         await settle();
         out.push(...dialogOk(where, 'the delete question'), ...(await closeDialog('the delete question')));
       } else out.push(`${where}: a save cannot be deleted`);
+      const ren = m.querySelector('button[title="Rename the save"]');
+      if (ren && m.querySelectorAll('button[title="Rename the save"]').length === 1) {
+        ren.click();
+        await settle();
+        out.push(...dialogOk(where, 'the rename dialog'), ...(await closeDialog('the rename dialog')));
+      } else out.push(`${where}: the save slot alone should offer a rename`);
     }
     document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
     await settle();
@@ -318,6 +330,17 @@ async function options(where) {
   return Object.keys(OPTIONS).filter((k) => !found.has(k)).map((k) => `${where}: "${k}" cannot be found`);
 }
 
+/** A bus does not run on a tram map; a map without modes takes everything. */
+function transportModes() {
+  const out = [];
+  const bus = { transport: ['bus'] };
+  const tram = { transport: ['tram'] };
+  if (transportRefusal({}, bus) || transportRefusal({ transport: [] }, tram)) out.push('transport: a map without modes must take every vehicle');
+  if (!transportRefusal({ transport: ['tram'] }, bus)) out.push('transport: a bus must not run on a tram map');
+  if (transportRefusal({ transport: ['tram', 'bus'] }, bus) || transportRefusal({ transport: ['tram'] }, tram)) out.push('transport: a vehicle of the map\'s mode must run');
+  return out;
+}
+
 /** A date the player typed stays when a duty is chosen, even outside the map's `[years]`. */
 async function dateOutsideTheMapsYears() {
   const out = [];
@@ -336,6 +359,230 @@ async function dateOutsideTheMapsYears() {
   if (S.choice.date !== '2025-06-01') out.push(`date: choosing a duty changed it to ${S.choice.date}`);
   set({ maps, choice, lines });
   return out;
+}
+
+/** Shared codes must select, highlight and launch the requested weekday variant. */
+async function duplicateTourNumbers() {
+  const out = [];
+  const saved = { choice: S.choice, lines: S.lines, settings: S.settings };
+  const base = S.lines.list?.find((l) => l.tours.length > 1);
+  if (!base) return ['duplicate tours: fixture needs two tours'];
+  const first = { ...base.tours[0], id: 'weekday-a', number: '1', runs: true };
+  const second = { ...base.tours[1], id: 'weekday-b', number: '1', runs: false, next_run: '1989-05-31' };
+  const line = { ...base, tours: [first, second] };
+  const host = document.createElement('div');
+  document.body.append(host);
+  const originalFetch = window.fetch;
+  window.fetch = (url, ...args) => String(url).endsWith('/lines.json')
+    ? Promise.resolve(new Response(JSON.stringify([{ ...line, tours: line.tours.map((x) => ({ ...x, runs: S.choice.date === second.next_run ? x.id === second.id : x.id === first.id })) }])))
+    : originalFetch(url, ...args);
+  try {
+    set({ choice: { ...S.choice, line: line.name, tour: first.id, time: 0, date: '1989-05-30', free: false, lan_mode: 'off', season: 'auto' }, lines: { ...S.lines, list: [line] }, settings: { ...S.settings, use_real_date: false } });
+    render(html`<${Tours} line=${line} />`, host);
+    await settle();
+    host.querySelectorAll('.tour-row')[1].click();
+    if (S.choice.date !== second.next_run) out.push('duplicate tours: selecting another day did not advance the date');
+    await settle();
+    if (S.choice.tour !== second.id || curTour()?.id !== second.id) out.push('duplicate tours: second variant cannot be selected');
+    if ((await duty()).tour !== '1') out.push('duplicate tours: launch must use the displayed tour code');
+    if (resolveTour(line, '1') !== first) out.push('duplicate tours: legacy selection did not prefer the active variant');
+    await settle();
+    const selected = [...host.querySelectorAll('.tour-row[aria-selected="true"]')];
+    if (selected.length !== 1) out.push(`duplicate tours: expected one selected row, got ${selected.length}`);
+    host.querySelectorAll('.tour-row')[0].click();
+    if (S.choice.tour !== first.id || curTour()?.id !== first.id) out.push('duplicate tours: cannot switch back');
+  } finally {
+    render(null, host);
+    host.remove();
+    window.fetch = originalFetch;
+    set(saved);
+  }
+  return out;
+}
+
+/** Reproduces the missing 3D preview of an uninstalled bus in a server picker.
+ * Its old absolute-positioned placeholder covered all buttons and stole clicks. */
+async function serverOnlyBusPicker() {
+  const issues = [];
+  const saved = { choice: S.choice, vehicles: S.vehicles, page: S.page };
+  const host = document.createElement('div');
+  document.body.append(host);
+  const a = {
+    file: 'Vehicles/CI Test/A.bus', name: 'Test A', type_name: 'Test A',
+    manufacturer: 'Test', folder: 'Vehicles/CI Test', paints: [],
+    transport: ['bus'], server_only: true, server_catalog: true,
+    installed: false, missing_packs: [],
+  };
+  // Keep the test models in separate folders: the picker groups same-folder
+  // buses into one family and otherwise displays their shortened variant names.
+  const b = { ...a, file: 'Vehicles/CI Other/B.bus', folder: 'Vehicles/CI Other', name: 'Test B', type_name: 'Test B' };
+  let closed = 0;
+  const mount = async () => {
+    render(html`<${BusPicker} onClose=${() => closed++} />`, host);
+    await settle();
+  };
+  const rowFor = (name) => [...host.querySelectorAll('.picker .left .list .list-item')]
+    .find((el) => el.querySelector('.title')?.textContent.trim() === name);
+  const reachable = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return hit === el || el.contains(hit);
+  };
+  try {
+    set({ choice: { ...S.choice, lan_mode: 'off', bus: a.file, paint: '' }, vehicles: [a, b], page: 'profile' });
+    await mount();
+    const emptyPreview = host.querySelector('.picker .detail > .stage-empty');
+    if (!emptyPreview) issues.push('missing-server-bus picker: placeholder is absent');
+    if (emptyPreview && getComputedStyle(emptyPreview).position === 'absolute')
+      issues.push('missing-server-bus picker: placeholder covers the dialog');
+    const confirm = host.querySelector('.dialog-foot .btn.primary');
+    const search = host.querySelector('.picker .search input');
+    const paints = host.querySelector('.picker .field .select');
+    for (const [name, element] of [['confirm', confirm], ['search', search], ['paint', paints]]) {
+      if (!reachable(element)) issues.push(`missing-server-bus picker: ${name} cannot receive clicks`);
+    }
+    const selected = rowFor('Test B');
+    if (!selected || !reachable(selected)) {
+      issues.push('missing-server-bus picker: second bus cannot be selected');
+    } else {
+      selected.click();
+      await settle();
+      host.querySelector('.dialog-foot .btn.primary')?.click();
+      await settle();
+      if (S.choice.bus !== b.file || closed !== 1)
+        issues.push('missing-server-bus picker: Choose this bus did not commit selection and close');
+    }
+    render(null, host);
+    await settle(50);
+    set({ choice: { ...S.choice, bus: a.file, paint: '' } });
+    await mount();
+    const second = rowFor('Test B');
+    if (!second) issues.push('missing-server-bus picker: double-click row absent');
+    else {
+      second.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      await settle();
+      if (S.choice.bus !== b.file)
+        issues.push('missing-server-bus picker: double-click used the previous selection');
+    }
+  } catch (e) {
+    issues.push(`missing-server-bus picker: ${e.message}`);
+  } finally {
+    render(null, host);
+    host.remove();
+    set(saved);
+  }
+  return issues;
+}
+
+/** A map's star must save into the same favourites list a bus's star uses, and the Starred
+ * filter must then show that map alone without changing the choice when it is starred. */
+async function mapPickerFavourites() {
+  const issues = [];
+  const saved = { maps: S.maps, favourites: S.favourites, choice: S.choice };
+  const host = document.createElement('div');
+  document.body.append(host);
+  const a = { file: 'maps/CI Test A', name: 'Test A', friendly: 'Test A', entry_points: [{}], transport: ['bus'], installed: false };
+  const b = { ...a, file: 'maps/CI Test B', name: 'Test B', friendly: 'Test B' };
+  let closed = 0;
+  try {
+    set({ maps: [a, b], favourites: [], choice: { ...S.choice, map: a.file, entry: 0, start_trip: null } });
+    render(html`<${MapPicker} onClose=${() => closed++} />`, host);
+    await settle();
+    const star = host.querySelectorAll('.tiles .tile-wrap')[1]?.querySelector('.tile-star');
+    if (!star) issues.push('map picker: a map tile has no star');
+    else {
+      star.click();
+      await settle();
+      if (!S.favourites.includes(favKey(b.file))) issues.push('map picker: starring a map did not save it');
+      if (!host.querySelectorAll('.tiles .tile-wrap')[1]?.querySelector('.tile-star.on'))
+        issues.push('map picker: the starred map is not marked on its tile');
+    }
+    const starred = [...host.querySelectorAll('.segmented button')].find((el) => el.textContent.trim() === 'Starred');
+    if (!starred) issues.push('map picker: no Starred filter');
+    else {
+      starred.click();
+      await settle();
+      const tiles = [...host.querySelectorAll('.tiles .tile-wrap .cap b')].map((el) => el.textContent.trim());
+      if (tiles.length !== 1 || tiles[0] !== 'Test B') issues.push(`map picker: Starred shows ${tiles.join(', ') || 'no maps'}`);
+      const tile = host.querySelector('.tiles .tile-wrap .tile');
+      if (!tile) issues.push('map picker: the starred map cannot be chosen');
+      else {
+        tile.click();
+        await settle();
+        if (S.choice.map !== b.file || closed !== 1) issues.push('map picker: choosing the starred map did not close the picker');
+      }
+    }
+  } catch (e) {
+    issues.push(`map picker: ${e.message}`);
+  } finally {
+    render(null, host);
+    host.remove();
+    set(saved);
+  }
+  return issues;
+}
+
+/** Render the phone's Drive page and check the primary action for each saved-situation state. */
+async function mobileContinuePrimary() {
+  const issues = [];
+  const { MobileApp } = await import('../ui/js/mobile/mobile.js');
+  const saved = { choice: S.choice, situations: S.situations, page: S.page, poll: S.poll, maps: S.maps, vehicles: S.vehicles, driveBeforeJoin: S.driveBeforeJoin };
+  const root = document.createElement('div');
+  document.body.append(root);
+  const phone = document.documentElement.classList.contains('phone');
+  document.documentElement.classList.add('phone');
+  root.style.height = '600px';
+  const slot = { name: 'Quicksave', file: 'q', saved: 1, slot: true };
+  const last = { name: 'Last situation', file: 'laststn.osn', saved: 2, slot: false };
+  const cases = [
+    { name: 'no saves', situations: [], primary: 'Start', rows: [] },
+    { name: 'slot-only save', situations: [slot], primary: 'Start', rows: ['Quicksave'] },
+    { name: 'Last situation', situations: [slot, last], primary: 'Continue', rows: ['Quicksave', 'Last situation'] },
+    { name: 'joined server', joined: true, situations: [last], primary: 'Join and drive', rows: [] },
+  ];
+  try {
+    for (const c of cases) {
+      set({
+        page: 'drive',
+        choice: { ...CHOICE_DEFAULTS, lan_mode: c.joined ? 'join' : 'off', lan_addr: c.joined ? 'example.test' : '', lan_server: c.joined ? { asked: true } : null, map: 'maps/Test/global.cfg', bus: 'vehicles/Test.bus', paint: '' },
+        situations: c.situations,
+        poll: { instances: [], jobs: [] },
+        maps: [], vehicles: [],
+      });
+      render(html`<${MobileApp} />`, root);
+      await settle(80);
+      const buttons = [...root.querySelectorAll('.m-go .m-start')];
+      const action = (re) => buttons.find((b) => re.test(b.textContent.replace(/\s+/g, ' ').trim()));
+      const cont = action(/^Continue$/);
+      const start = action(/^(Join and drive|Host and drive|Start driving|Start the duty)$/);
+      if (!start) issues.push(`mobile ${c.name}: no Start action is rendered`);
+      if (c.joined) {
+        if (cont) issues.push('mobile joined server: Continue must not be offered');
+      } else {
+        // Continue only exists when there is a saved situation to resume.
+        if (c.situations.length > 0 && !cont) issues.push(`mobile ${c.name}: no Continue action is rendered`);
+        if (c.primary === 'Continue' && !start) issues.push('mobile Last situation: Start must stay available with Continue');
+      }
+      const primary = buttons.find((b) => !b.classList.contains('secondary'));
+      const wanted = c.primary === 'Continue' ? cont : start;
+      if (!primary || primary !== wanted) issues.push(`mobile ${c.name}: ${c.primary} must be the primary action`);
+      if (c.name === 'no saves' && cont) issues.push('mobile no saves: Continue must not be offered');
+      const rows = [...root.querySelectorAll('.m-list .m-row-label')].map((x) => x.textContent.trim().split('\n')[0]);
+      for (const name of c.rows) if (!rows.includes(name)) issues.push(`mobile ${c.name}: save row ${name} is missing`);
+      render(null, root);
+      await settle(30);
+    }
+  } catch (e) {
+    issues.push(`mobile primary action check: ${e.message}`);
+  } finally {
+    render(null, root);
+    root.remove();
+    document.documentElement.classList.toggle('phone', phone);
+    root.style.height = '';
+    set(saved);
+  }
+  return issues;
 }
 
 export async function run({ themes = ['dark', 'light'], layouts = LAUNCHER_LAYOUTS.map(([id]) => id), check = ['options', 'use'] } = {}) {
@@ -362,6 +609,22 @@ export async function run({ themes = ['dark', 'light'], layouts = LAUNCHER_LAYOU
     }
     report[where] = [...new Set(out)];
   }
+  report['duplicate tour numbers'] = await duplicateTourNumbers();
   report['duty date'] = await dateOutsideTheMapsYears();
+  report['transport modes'] = transportModes();
+  const primaryCases = [
+    [[], false],
+    [[{ name: 'Quicksave', file: 'q', saved: 1, slot: false }], false],
+    [[{ name: 'Last situation', file: 'laststn.osn', saved: 2, slot: false }], true],
+    [[{ name: 'Quicksave', file: 'q', saved: 1, slot: false }, { name: 'Last situation', file: 'laststn.osn', saved: 2, slot: false }], true],
+  ];
+  report['continue is primary for an active duty'] = primaryCases
+    .filter(([list, want]) => continueIsPrimary(list) !== want)
+    .map(([list]) => `unexpected primary state for ${list.map((x) => x.name).join(', ') || 'no saves'}`);
+  report['mobile continue and start'] = await mobileContinuePrimary();
+  report['server-only bus picker'] = await serverOnlyBusPicker();
+  report['map picker favourites'] = await mapPickerFavourites();
+  try { await hostLaunchStaysOnDrive(); report['host launch stays on Drive'] = []; }
+  catch (e) { report['host launch stays on Drive'] = [e.message]; }
   return report;
 }

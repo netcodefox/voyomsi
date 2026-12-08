@@ -129,7 +129,7 @@ pub(crate) fn place_on_duty(args: &mut Args) {
             } else if args.auto_entry {
                 entries.iter().filter_map(|e| cost(e.2, e.3).map(|c| (e, c))).min_by(|a, b| a.1.total_cmp(&b.1))
             } else {
-                entries.iter().find(|e| e.0 == args.entry.min(entries.len().saturating_sub(1))).and_then(|e| cost(e.2, e.3).map(|c| (e, c)))
+                entries.iter().find(|e| e.0 == args.entry.min(world.global.entry_points.len().saturating_sub(1))).and_then(|e| cost(e.2, e.3).map(|c| (e, c)))
             };
             let Some(((ei, name, _, _), way)) = pick else {
                 log::info!("duty start: no entry point leads to stop {} '{}' of trip {}", j, stop.name.trim(), trip.name);
@@ -167,4 +167,46 @@ pub(crate) fn place_on_duty(args: &mut Args) {
         }
     }
     log::info!("duty start: no stop of the next trips can be reached from the entry points; the timetable decides, {:.1} s", t0.elapsed().as_secs_f64());
+}
+
+/// Adjust the new session's cabin once after script initialization, on any trip.
+pub(crate) fn set_starting_cabin_temperature(
+    args: &Args,
+    vehicle: &mut omsi_sim::VehicleInstance,
+) {
+    if use_comfortable_cabin(args) {
+        if args.on_foot {
+            args.pending_cabin_temperature
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            vehicle.set_cabin_temperature(22.0);
+        }
+    }
+}
+
+fn use_comfortable_cabin(args: &Args) -> bool {
+    args.comfortable_cabin_on_start && !args.is_resuming()
+}
+
+#[cfg(test)]
+mod cabin_temperature_tests {
+    use super::*;
+
+    #[test]
+    fn cabin_start_follows_switch_on_every_trip_and_preserves_saved_state() {
+        let mut args = Args::parse_from(["voyomsi", "--comfortable-cabin-on-start"]);
+        assert!(use_comfortable_cabin(&args));
+        // The same enabled switch applies to the first and later trips of a tour.
+        args.line = Some("5".into());
+        args.tour = Some("1".into());
+        for trip in ["1", "2", "4"] {
+            args.trip = Some(trip.into());
+            assert!(use_comfortable_cabin(&args));
+        }
+        args.comfortable_cabin_on_start = false;
+        assert!(!use_comfortable_cabin(&args));
+        args.comfortable_cabin_on_start = true;
+        args.situation = Some("saved.osn".into());
+        assert!(!use_comfortable_cabin(&args));
+    }
 }

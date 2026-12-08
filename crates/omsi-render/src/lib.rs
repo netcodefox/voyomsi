@@ -17,34 +17,43 @@
 
 pub mod angle;
 pub mod atmosphere;
+mod cloud_pass;
 pub mod clouds;
 mod cookies;
-pub use cookies::{Cookie, COOKIE_LAYERS};
+pub use cookies::{COOKIE_LAYERS, Cookie};
+mod glass_mips;
 mod gpu_memory;
-pub use gpu_memory::{Ceiling, GpuMemory};
-mod passes;
+pub use gpu_memory::{Ceiling, GpuMemory, card_vram_mb, set_system_memory_mb};
 mod device_selection;
-use passes::{Encoders, FrameArgs, FrameEnv, PassTimers, StageClock};
+mod passes;
 use gpu_memory::adapter_vram_mb;
-pub mod pipeline_cache;
-mod pipelines;
-mod puddles;
-mod rt;
-mod rt_tex;
-mod shaders;
-mod srgb_encode;
-mod triple;
+use passes::{Encoders, FrameArgs, FrameEnv, PassTimers, StageClock};
 mod frame_plan;
+mod vehicle_dirt;
+pub use vehicle_dirt::{
+    DIRT_VEHICLES, DIRT_VEHICLES_CLASSIC, VehicleDirt, WIPER_PLACES, WIPERS_PER_BODY, WiperField,
+};
 mod gpu;
 mod lighting;
+pub mod pipeline_cache;
+mod pipelines;
+mod precip;
+mod puddles;
 mod render;
 mod resources;
+mod rt;
+mod rt_tex;
 mod scene;
+mod shaders;
 mod sky;
+mod srgb_encode;
 mod surface;
 mod targets;
+pub mod temporal;
+mod triple;
 mod uniforms;
 mod view;
+mod vol_fog;
 pub(crate) use frame_plan::*;
 pub use gpu::*;
 pub use lighting::*;
@@ -55,11 +64,17 @@ pub(crate) use shaders::*;
 pub use sky::*;
 pub use surface::*;
 pub(crate) use targets::*;
+pub use temporal::{
+    DLSS_SHARPEN, FrameGeneration, FrameGenerationKind, Temporal, TemporalQuality, TemporalUpscaler,
+};
+pub(crate) use temporal::{
+    TEMPORAL_MASK_FORMAT, TEMPORAL_MOTION_FORMAT, TemporalFrame, TemporalPipelines, TemporalState,
+};
+pub use triple::{ScreenView, TripleScreen, panel_width};
 pub use uniforms::*;
 pub use view::*;
-pub use triple::{panel_width, ScreenView, TripleScreen};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use omsi_geometry::MeshData;
 use std::collections::HashMap;
@@ -68,6 +83,25 @@ use std::sync::Arc;
 pub type MeshId = usize;
 pub type TextureId = usize;
 pub type MaterialId = usize;
+
+/// RCAS's strength for the FSR sharpening slider (0..1): its whole range onto 0..0.8 of AMD's
+/// lobe. Measured on a GCN card, AMD's strongest (1.0) grained the gauges and outlined the
+/// bus and the trees, 0.8 was as sharp as the standard upscaler and clean - so that is 100 %.
+pub(crate) fn fsr1_rcas_strength(slider: f32) -> f32 {
+    0.8 * slider.clamp(0.0, 1.0)
+}
+
+/// Optional FSR1 experiment from the environment (`OMSI_FSR1`), read once for the run (the
+/// setting itself can change while the game runs: `Renderer::set_upscaler`). The standard
+/// upscaler and all shader pipelines stay as-is when neither asks for it.
+pub(crate) fn fsr1_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        omsi_cfg::flags::OMSI_FSR1
+            .var()
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    })
+}
 
 /// The enhanced path's post pipelines (post.wgsl).
 struct PostPipelines {
@@ -79,7 +113,11 @@ struct PostPipelines {
     /// Straight into the target, or gamma-encoded for FXAA.
     tonemap: wgpu::RenderPipeline,
     tonemap_encoded: wgpu::RenderPipeline,
+    /// The tone map's table of colours for this frame's grade and exposure.
+    tone_lut: wgpu::RenderPipeline,
     fxaa: wgpu::RenderPipeline,
+    /// The picture as absolute radiance at half size, for the next frame's bounced light.
+    history: wgpu::RenderPipeline,
 }
 
 /// The pipelines of the main pass for one colour target format: the swap chain's, and
@@ -87,15 +125,15 @@ struct PostPipelines {
 struct PassPipelines {
     /// Single-sampled films, drawn after resolving the scene and its reflections.
     rain_pipelines: Vec<wgpu::RenderPipeline>,
-    /// Indexed by `pipe_code`: 4 depth/blend kinds x culled x depth-biased.
+    /// Indexed by `pipe_code`: the kinds x without the PBR code x culled x depth-biased.
     pipelines: Vec<wgpu::RenderPipeline>,
     corona_pipeline: wgpu::RenderPipeline,
     /// Smoke particles (`[smoke]`): the corona sprite alpha-blended with the smoke texture.
     smoke_pipeline: wgpu::RenderPipeline,
-    /// The snowfall (snow.wgsl), opaque over the scene (premultiplied); none with
-    /// `basic_pipelines`.
+    /// The snowfall (snow.wgsl), opaque over the scene (premultiplied); with
+    /// `basic_pipelines` on a phone only (`snowfall_pipeline`).
     snow_pipeline: Option<wgpu::RenderPipeline>,
-    /// The rainfall (rain.wgsl), as the snowfall; with `basic_pipelines` on computers too.
+    /// The rainfall (rain.wgsl), as the snowfall; with `basic_pipelines` too (`rainfall_pipeline`).
     rain_fall_pipeline: Option<wgpu::RenderPipeline>,
     sky_pipeline: wgpu::RenderPipeline,
 }
@@ -108,6 +146,9 @@ pub struct Renderer {
     material_layout: wgpu::BindGroupLayout,
     pass: PassPipelines,
     hdr_pass: Option<PassPipelines>,
+    /// Enhanced colour/mask without desktop ray-reflection surface attachments.
+    hdr_eye_pass: Option<PassPipelines>,
+    eye_pipeline_kit: Option<pipelines::passes::EyePipelineKit>,
     reflection_pass: Option<PassPipelines>,
     overlay_pipeline: wgpu::RenderPipeline,
     overlay_layout: wgpu::BindGroupLayout,
@@ -126,14 +167,49 @@ pub struct Renderer {
     /// Plain opaque, alpha-tested, and the opaque portions of blended transmap materials;
     /// each has a two-sided and a culled variant.
     prepass_pipelines: [wgpu::RenderPipeline; 6],
+    /// Temporal upscaling: the prepass with motion vectors (made when it is asked for), the
+    /// upscaler and its targets once the first frame started it, whether it could not, and
+    /// whether the picture being drawn is the window's own (`render`: the one it is for).
+    temporal_pipes: Option<TemporalPipelines>,
+    temporal: Option<TemporalState>,
+    temporal_failed: bool,
+    temporal_window: bool,
+    /// Strength of the glow around nightmap-lit surfaces, from `Settings::nightmap_glow`. The
+    /// renderer keeps it separately from the lighting so a view that is not the player's own
+    /// (a mirror, a photo, an off-screen picture) can leave it out.
+    nightmap_glow: f32,
+    temporal_kept: Option<temporal::Runtime>,
+    /// The upscaler failed while the card was out of memory: the options it was drawn with,
+    /// tried once more when the texture budget has had its time (`retry_upscaler`), its
+    /// runtime kept meanwhile in `temporal_kept` (Streamline on Vulkan cannot start twice).
+    upscaler_retry: Option<(std::time::Instant, RenderOptions)>,
+    /// That retry was made (there is no second).
+    upscaler_retried: bool,
+    /// The window's frame generation, while it has one: on Windows while its swap chain is
+    /// frame generation's, on a Mac `SurfaceState::set_frame_generation`'s.
+    frame_generation: Option<temporal::FrameGeneration>,
+    /// The frame's numbers, waiting for `temporal_present` at the end of it.
+    temporal_pending: Option<TemporalFrame>,
     /// The same, at the main pass's sample count (colour writes off):
     /// its own depth laid first (see `encode_prefill`), so that its costly shading runs
     /// once per visible surface.
     prepass_msaa_pipelines: Option<[wgpu::RenderPipeline; 6]>,
+    prepass_eye_pipelines: Option<[wgpu::RenderPipeline; 6]>,
+    pane_mask: Option<pipelines::scene::PaneMaskPipelines>,
+    pane_depth: Option<((u32, u32), wgpu::TextureView, wgpu::BindGroup)>,
+    /// The ground albedo pass's pipelines (see `SceneBase::ground_pipeline_at`); none where
+    /// the enhanced path is left out or on OpenGL.
+    ground_pipelines: Option<[wgpu::RenderPipeline; 8]>,
+    /// Whether the camera group's slot 8 (the AO's picture) holds the ground albedo picture
+    /// instead - while the ambient occlusion is off, see `ground_should_bind`.
+    ground_bound: std::cell::Cell<bool>,
     /// Ambient occlusion and its blur; none on OpenGL (GLES), whose shading language cannot
     /// read a depth texture texel by texel - the pipelines failed there, AO off or not (#422).
     ssao_pipeline: Option<wgpu::RenderPipeline>,
     blur_pipeline: Option<wgpu::RenderPipeline>,
+    /// (into two-channel targets: see `pipelines::ssao::Ssao`)
+    plain_ssao_pipeline: Option<wgpu::RenderPipeline>,
+    plain_blur_pipeline: Option<wgpu::RenderPipeline>,
     /// The settings this renderer was built with.
     pub options: RenderOptions,
     puddles: Option<puddles::Pipelines>,
@@ -161,6 +237,8 @@ pub struct Renderer {
     mirror_sampler: wgpu::Sampler,
     /// The addressing of the next material's textures (`[matl_texadress_*]`).
     pub address_next: std::cell::Cell<TexAddressing>,
+    /// The vehicles' road dirt the enhanced picture lays over them (`set_vehicle_dirt`).
+    pub(crate) vehicle_dirt: vehicle_dirt::DirtState,
     /// The next material is lit at night by the tile light maps (`[LightMapMapping]`, the
     /// splines) instead of the map's lamps.
     pub light_map_next: std::cell::Cell<bool>,
@@ -179,17 +257,20 @@ pub struct Renderer {
     /// Draw the models' `[isshadow]` shadow blobs (see [`RenderOptions::shadow_blobs`]).
     /// Settable while the game runs, so the graphics list can switch it off at once.
     pub shadow_blobs: bool,
+    /// Driving motion blur of the window's next frames, 0 off .. 1 at full strength.
+    /// The app sets it from the player bus's speed each frame; the HUD is drawn afterwards.
+    pub(crate) driving_motion_blur: f32,
     /// GPU time per pass (OMSI_GPU_TIMERS, when the device has timestamp queries): the
-    /// mirrors and the window's picture apart, each timed on its own.
-    gpu_timers: [Option<GpuTimers>; 2],
-    /// Pictures drawn since start, the mirrors' and the window's (as `gpu_timers`): a mirror's
-    /// GPU time is measured one picture at a time, and a frame may draw two.
-    pictures: std::cell::Cell<[u64; 2]>,
+    /// physical mirrors, desktop and each headset eye timed independently.
+    gpu_timers: [Option<GpuTimers>; 4],
+    /// Pictures drawn since start: physical mirrors, desktop, left eye, right eye.
+    pictures: std::cell::Cell<[u64; 4]>,
     /// Seconds spent per stage of `render_inner` since start (OMSI_PROFILE).
     pub stats: std::cell::RefCell<std::collections::BTreeMap<&'static str, f64>>,
     /// What the window's pictures drew since start, summed (OMSI_PROFILE): instances that
     /// passed the culling and draws per pass.
     pub counts: std::cell::RefCell<std::collections::BTreeMap<&'static str, f64>>,
+    deferred: std::cell::RefCell<Vec<wgpu::CommandBuffer>>,
     pub frame_draws: (usize, usize),
     profiling: bool,
     draw_audit_at: std::time::Instant,
@@ -248,6 +329,23 @@ pub struct RenderOptions {
     /// The 3D picture of the window drawn at this fraction of its size and scaled up
     /// (0.5..1); 0 = automatic: full size up to `AUTO_SCALE_PIXELS`, smaller above.
     pub render_scale: f32,
+    /// Experimental FSR1 spatial upscaler (at the start, or later with `set_upscaler`).
+    pub fsr1: bool,
+    /// NVIDIA DLSS, AMD FSR 3 or Apple MetalFX instead of multisampling, FXAA and the render
+    /// scale: DirectX 12 or Vulkan with the vendor's DLLs beside the game, or Metal on a Mac
+    /// (see `temporal`). Elsewhere, or when it cannot start, the picture is drawn as without it.
+    pub temporal: Option<Temporal>,
+    /// The player's MSAA while an upscaler has taken its place.
+    pub msaa_fallback: u32,
+    /// RCAS sharpening strength, from 0 (none) to 1.
+    pub fsr_sharpness: f32,
+    /// How much DLSS's result is sharpened after it (DLSS no longer sharpens itself), from 0
+    /// (none) to 1; 0.25 was the fixed amount before it was a setting. Read every frame.
+    pub dlss_sharpness: f32,
+    /// VR: each eye is drawn at this fraction of its headset image and scaled up to it (by
+    /// FSR 1, or the standard upscaler with FSR 1 off); 1 = drawn at the image's size.
+    /// Set by `start_xr`: below 1 only when VR started with FSR 1.
+    pub xr_scale: f32,
     /// Uncompressed texture files (BMP, TGA, JPG) are compressed to BC1/BC3 on loading
     /// where the device takes block formats and the result is close to the picture
     /// (DXT files always go up as blocks there).
@@ -298,7 +396,33 @@ pub struct RenderOptions {
     /// reflections, where the device can trace rays (hardware ray queries); elsewhere the
     /// enhanced picture as it is.
     pub ray_tracing: bool,
+    /// Experimental, with `ray_tracing`: ray-traced global illumination (the settings'
+    /// `rt_gi`) - the light the surfaces round a point send back to it, one diffuse bounce
+    /// traced at half size and gathered over the frames (rt/gi.rs). Read every frame: it
+    /// needs no rebuild.
+    pub rt_gi: bool,
+    /// The Enhanced picture's street-scale light: the sky's occlusion by houses and trees
+    /// over 18 m, and the light the surfaces send to each other (the settings'
+    /// `street_light`). `None`: as the chip allows (off on a small or shared one, see
+    /// `gpu_memory::lighter_picture`).
+    pub street_light: Option<bool>,
+    /// Which lights cast shadows in the Enhanced picture (the settings' `light_shadows`): 0
+    /// none, 1 the street lamps (looking down) and the vehicles' headlamps, 2 every light - the
+    /// spots too, along their own axis, and the lamps that shine every way in cube maps.
+    pub light_shadows: u8,
+    /// The clouds' shadow over the land and the sun's shafts through a broken sky (the settings'
+    /// `cloud_shadows`).
+    pub cloud_shadows: bool,
+    /// The glare round bright lights and the lamps' halo in the night air (the settings'
+    /// `light_glow`).
+    pub light_glow: bool,
+    /// The Enhanced picture's volumetric fog (the settings' `volumetric_fog`): the air
+    /// marched through, with the sun's shafts, the clouds' shadows and drifting banks of
+    /// fog (volumetric_fog.wgsl). Off, the analytic fog of the main pass as before.
+    pub volumetric_fog: bool,
+    pub puddle_reflections: bool,
     pub max_scene: Option<(u32, u32)>,
+    pub detailed_trees: bool,
 }
 
 impl Default for RenderOptions {
@@ -309,6 +433,12 @@ impl Default for RenderOptions {
             shadow_size: SHADOW_SIZE,
             ssao: true,
             render_scale: 0.0,
+            fsr1: false,
+            temporal: None,
+            msaa_fallback: 0,
+            xr_scale: 1.0,
+            fsr_sharpness: 0.8,
+            dlss_sharpness: temporal::DLSS_SHARPEN,
             compress_textures: true,
             gpu_texture_compression: true,
             fxaa: true,
@@ -323,7 +453,15 @@ impl Default for RenderOptions {
             no_enhanced: false,
             preview_only: false,
             ray_tracing: false,
+            rt_gi: false,
+            street_light: None,
+            light_shadows: 1,
+            cloud_shadows: false,
+            light_glow: false,
+            volumetric_fog: true,
+            puddle_reflections: true,
             max_scene: None,
+            detailed_trees: false,
         }
     }
 }
@@ -336,7 +474,15 @@ impl Default for RenderOptions {
 /// million pixels, a 4K screen showed a picture of 58 % its size, and the enhanced
 /// graphics looked like textures of low quality; the frame-rate governor still steps down
 /// on a card that cannot keep up.
-pub const AUTO_SCALE_PIXELS: f32 = if cfg!(any(target_os = "macos", target_os = "android", target_os = "ios")) { 2_800_000.0 } else { 8_400_000.0 };
+pub const AUTO_SCALE_PIXELS: f32 = if cfg!(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+)) {
+    2_800_000.0
+} else {
+    8_400_000.0
+};
 
 /// Interior lamps one mesh may be lit by (OMSI: four; a model may list more in its
 /// `[illumination_interior]`), and the step of the lamp code sent to the shaders (`first *
@@ -358,35 +504,83 @@ const MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const AUX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 /// The renderer is built for Enhanced+: its HDR pipelines and targets have the two above.
-static RT_GBUF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RT_GBUF: crate::AdapterBool = crate::AdapterBool::new(6);
 fn rt_gbuf() -> bool {
     RT_GBUF.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// The camera group holds the traced global illumination's result (binding 22, `t_gi`):
+/// with the ray tracing, on a device that takes a seventeenth texture in a shader stage. The
+/// scene's camera and material groups hold sixteen without it - the WebGPU default and all
+/// that the Intel Vulkan profile asks for (`intel_vulkan_profile`); there the scene shader
+/// reads no `t_gi` and the global illumination stays off (rt/gi.rs).
+static GI_BINDING: crate::AdapterBool = crate::AdapterBool::new(8);
+pub(crate) fn gi_binding() -> bool {
+    GI_BINDING.load(std::sync::atomic::Ordering::Relaxed)
 }
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// The colour targets of a pipeline drawing into `format`: Enhanced and classic puddle
 /// shading draw into `HDR_FORMAT` with the screen mask beside it,
 /// written by the scene's own shader only (`mask`), coverage-blended where the colour is.
-fn color_targets(format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>, write: wgpu::ColorWrites, mask: bool, gbuf: bool) -> Vec<Option<wgpu::ColorTargetState>> {
-    let mut v = vec![Some(wgpu::ColorTargetState { format, blend, write_mask: write })];
+fn color_targets_for(
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+    write: wgpu::ColorWrites,
+    mask: bool,
+    gbuf: bool,
+    surfaces: bool,
+) -> Vec<Option<wgpu::ColorTargetState>> {
+    let mut v = vec![Some(wgpu::ColorTargetState {
+        format,
+        blend,
+        write_mask: write,
+    })];
     if format == HDR_FORMAT {
         v.push(Some(wgpu::ColorTargetState {
             format: MASK_FORMAT,
             blend: blend.map(|_| wgpu::BlendState {
-                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
                 alpha: wgpu::BlendComponent::REPLACE,
             }),
-            write_mask: if mask { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() },
+            write_mask: if mask {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            },
         }));
-        if rt_gbuf() {
+        if surfaces {
             // (premultiplied by the reflection's weight, the shader's alpha)
             let over = blend.map(|_| wgpu::BlendState {
-                color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-                alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
             });
-            let write = if gbuf { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::empty() };
-            v.push(Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: over, write_mask: write }));
-            v.push(Some(wgpu::ColorTargetState { format: AUX_FORMAT, blend: over, write_mask: write }));
+            let write = if gbuf {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            };
+            v.push(Some(wgpu::ColorTargetState {
+                format: GBUF_FORMAT,
+                blend: over,
+                write_mask: write,
+            }));
+            v.push(Some(wgpu::ColorTargetState {
+                format: AUX_FORMAT,
+                blend: over,
+                write_mask: write,
+            }));
         }
     }
     v
@@ -406,11 +600,51 @@ pub const SHADOW_RANGE_CLOSE: f32 = 32.0;
 const SHADOW_CLOSE_MAX: u32 = 2048;
 
 impl Renderer {
+    pub fn submit_with_frame(&self, commands: wgpu::CommandBuffer) {
+        let mut deferred = self.deferred.borrow_mut();
+        deferred.push(commands);
+        if deferred.len() >= 4 {
+            self.queue.submit(deferred.drain(..));
+        }
+    }
 
-    fn main_pass(&self, enhanced: bool, reflections: bool) -> &PassPipelines {
-        if enhanced { self.hdr_pass.as_ref().unwrap() }
-        else if reflections { self.reflection_pass.as_ref().unwrap() }
-        else { &self.pass }
+    pub fn take_deferred_commands(&self) -> Vec<wgpu::CommandBuffer> {
+        self.deferred.take()
+    }
+
+    /// Compile Enhanced+ colour-only pipelines once, when a headset session starts.
+    /// Desktop-only renderers never compile the headset variants.
+    pub fn prepare_xr_eye_pipelines(&mut self) {
+        if let Some(kit) = self.eye_pipeline_kit.take() {
+            let (pass, prefill) = kit.build(&self.device);
+            self.prepass_eye_pipelines = Some(prefill);
+            self.hdr_eye_pass = Some(pass);
+        }
+    }
+
+    fn main_pass(&self, enhanced: bool, reflections: bool, eye_color: bool) -> &PassPipelines {
+        if enhanced && eye_color {
+            self.hdr_eye_pass
+                .as_ref()
+                .or(self.hdr_pass.as_ref())
+                .unwrap()
+        } else if enhanced {
+            self.hdr_pass.as_ref().unwrap()
+        } else if reflections {
+            self.reflection_pass.as_ref().unwrap()
+        } else {
+            &self.pass
+        }
+    }
+
+    fn prefill_pipelines(&self, eye_color: bool) -> Option<&[wgpu::RenderPipeline; 6]> {
+        if eye_color {
+            self.prepass_eye_pipelines
+                .as_ref()
+                .or(self.prepass_msaa_pipelines.as_ref())
+        } else {
+            self.prepass_msaa_pipelines.as_ref()
+        }
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
@@ -437,7 +671,10 @@ impl Renderer {
         // (1, 0.85, 0.7 or 0.55 - the last for a phone's chip that is still too slow: see
         // the game's governor)
         let s = s.clamp(0.55, 1.0);
-        let level = [1.0f32, 0.85, 0.7, 0.55].into_iter().min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs())).unwrap_or(1.0);
+        let level = [1.0f32, 0.85, 0.7, 0.55]
+            .into_iter()
+            .min_by(|a, b| (a - s).abs().total_cmp(&(b - s).abs()))
+            .unwrap_or(1.0);
         self.scale.dynamic_scale.set(level);
     }
 
@@ -445,8 +682,134 @@ impl Renderer {
         self.scale.dynamic_scale.get()
     }
 
+    /// The upscaler, its sharpening and the render scale while the game runs: FSR 1's
+    /// passes are built the first time it is asked for (nothing for whoever never does).
+    /// False when FSR 1 was asked for and the driver has just refused it (said once): the
+    /// standard upscaler stays, and it is not tried again in this run.
+    pub fn set_upscaler(&mut self, fsr1: bool, sharpness: f32, render_scale: f32) -> bool {
+        self.scale.upscaler_asked = (fsr1, sharpness, render_scale);
+        self.options.fsr_sharpness = sharpness;
+        self.options.render_scale = render_scale;
+        let mut refused_now = false;
+        if fsr1 && self.scale.fsr.is_none() && !self.scale.fsr_refused {
+            match pipelines::upscale::build_fsr(
+                &self.device,
+                self.format,
+                &self.scale.upscale_layout,
+            ) {
+                Some(p) => self.scale.fsr = Some(p),
+                None => (self.scale.fsr_refused, refused_now) = (true, true),
+            }
+        }
+        self.options.fsr1 = fsr1 && self.scale.fsr.is_some();
+        // Keep compiled pipelines for quick toggles, but release full-resolution images
+        // while neither RCAS nor FSR needs them. They are recreated on the next draw.
+        if !self.options.fsr1 || fsr1_rcas_strength(sharpness) == 0.0 {
+            self.scale.fsr_target.get_mut().clear();
+        }
+        !refused_now
+    }
+
+    /// The driving motion blur of the window's next frames: 0 off, 1 at full strength.
+    /// The app sets it from the player bus's speed each frame; the HUD stays sharp.
+    pub fn set_driving_motion_blur(&mut self, amount: f32) {
+        self.driving_motion_blur = if amount.is_finite() {
+            amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// This frame's blur amount, zero for mirrors, VR eyes and triple panels. Values below
+    /// 0.01 count as off, so FSR 1 stays on while the bus is nearly still.
+    pub(crate) fn driving_blur_amount(&self, window: bool) -> f32 {
+        if window && self.driving_motion_blur >= 0.01 {
+            self.driving_motion_blur
+        } else {
+            0.0
+        }
+    }
+
+    /// FSR 1, its sharpening and the render scale as last asked for (`set_upscaler`; at the
+    /// start, the settings'): a menu change of something else leaves the upscaler alone.
+    pub fn upscaler_asked(&self) -> (bool, f32, f32) {
+        self.scale.upscaler_asked
+    }
+
+    /// VR starts with eyes of `eye_scale` (the eye resolution): the headset image's size as
+    /// a share of the runtime's recommendation. With FSR 1 on and built, the image is
+    /// full-sized and each eye is drawn at `eye_scale` of it and scaled up by FSR 1 (by
+    /// the standard upscaler if FSR 1 is turned off later); else the image itself is that
+    /// small and the runtime scales it, as before. `OMSI_OPENXR_SCALE` takes the place of
+    /// `eye_scale` here, and only here (read again for the headset image as well, it shrank
+    /// the image and FSR 1 shrank the eyes within it a second time).
+    pub fn start_xr(&mut self, eye_scale: f32) -> f32 {
+        let eye_scale = omsi_cfg::flags::OMSI_OPENXR_SCALE
+            .parse::<f32>()
+            .filter(|s| s.is_finite())
+            .unwrap_or(eye_scale)
+            .clamp(0.5, 1.0);
+        let fsr = self.options.fsr1 && self.scale.fsr.is_some() && eye_scale < 0.999;
+        self.options.xr_scale = if fsr { eye_scale } else { 1.0 };
+        if fsr { 1.0 } else { eye_scale }
+    }
+
+    /// The fraction of the headset's image an eye is drawn at (`start_xr`), when below 1.
+    pub(crate) fn xr_fsr_scale(&self) -> Option<f32> {
+        let s = self.options.xr_scale.clamp(0.5, 1.0);
+        (s < 0.999).then_some(s)
+    }
+
+    /// FSR 1 upscales the window's picture now (asked for, built, and the picture drawn
+    /// smaller than the window).
+    pub fn fsr_active(&self, width: u32, height: u32) -> bool {
+        self.options.fsr1
+            && self.scale.fsr.is_some()
+            && self.scene_size(width, height) != (width, height)
+    }
+
+    /// The upscaler the window's picture goes through now, as the frame rate names it: DLSS or
+    /// FSR 3 while it runs, FSR 1 while it scales the picture up, else None (the standard one).
+    pub fn upscaler_in_use(&self, width: u32, height: u32) -> Option<&'static str> {
+        match self
+            .options
+            .temporal
+            .filter(|_| self.temporal_pipes.is_some() && !self.temporal_failed)
+        {
+            Some(t) => Some(t.upscaler.label()),
+            None => self.fsr_active(width, height).then_some("FSR 1"),
+        }
+    }
+
+    /// The window's frame generation: upscaled frames hand it what it makes the in-between
+    /// frames from (on Windows `switch_frame_generation`'s, on a Mac
+    /// [`SurfaceState::set_frame_generation`]'s).
+    pub fn set_frame_generation(&mut self, frame_generation: Option<temporal::FrameGeneration>) {
+        self.frame_generation = frame_generation;
+    }
+
+    /// The in-between frames frame generation has made since it started, while it runs.
+    pub fn frames_generated(&self) -> Option<u64> {
+        self.frame_generation
+            .as_ref()
+            .filter(|g| g.working())
+            .map(|g| g.generated())
+    }
+
     /// The size the 3D scene is drawn at for a window of this size.
     pub fn scene_size(&self, width: u32, height: u32) -> (u32, u32) {
+        if let Some(t) = self
+            .options
+            .temporal
+            .filter(|_| self.temporal_pipes.is_some() && !self.temporal_failed)
+        {
+            return temporal::fallback_render_size(t.quality, (width, height));
+        }
+        self.scaled_size(width, height)
+    }
+
+    /// `scene_size` by the render scale alone: what a picture no upscaler takes is drawn at.
+    pub(crate) fn scaled_size(&self, width: u32, height: u32) -> (u32, u32) {
         let s = self.scene_scale(width, height);
         if s >= 0.999 {
             return (width, height);
@@ -467,7 +830,12 @@ fn scene_scale_for(requested: f32, width: u32, height: u32) -> f32 {
     let pixels = width as f32 * height as f32;
     if requested > 0.0 {
         let requested = requested.clamp(0.5, 1.0);
-        if cfg!(any(target_os = "macos", target_os = "android", target_os = "ios")) && pixels > AUTO_SCALE_PIXELS {
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios"
+        )) && pixels > AUTO_SCALE_PIXELS
+        {
             return requested.min((AUTO_SCALE_PIXELS / pixels).sqrt().clamp(0.5, 1.0));
         }
         return requested;
@@ -480,14 +848,22 @@ fn scene_scale_for(requested: f32, width: u32, height: u32) -> f32 {
 }
 
 fn scene_scale_within(s: f32, max_scene: Option<(u32, u32)>, width: u32, height: u32) -> f32 {
-    max_scene.map_or(s, |(w, h)| s.min(w as f32 / width as f32).min(h as f32 / height as f32).max(0.5))
+    max_scene.map_or(s, |(w, h)| {
+        s.min(w as f32 / width as f32)
+            .min(h as f32 / height as f32)
+            .max(0.5)
+    })
 }
 
 /// Is `p` inside a vehicle's `[boundingbox]` (origin, heading in degrees, w l h cx cy cz)?
 /// The same box the shader keeps the weather out of, without its margins.
 fn point_in_vehicle_box(p: DVec3, (origin, heading, bb): &(DVec3, f64, [f32; 6])) -> bool {
-    let d = (p - *origin).as_vec3();
-    let (sh, ch) = (*heading as f32).to_radians().sin_cos();
+    point_in_turned_box(p, *origin, (*heading as f32).to_radians().sin_cos(), bb)
+}
+
+/// `point_in_vehicle_box` with the heading's sine and cosine given.
+fn point_in_turned_box(p: DVec3, origin: DVec3, (sh, ch): (f32, f32), bb: &[f32; 6]) -> bool {
+    let d = (p - origin).as_vec3();
     let x = d.x * ch - d.y * sh - bb[3];
     let y = d.x * sh + d.y * ch - bb[4];
     let z = d.z - bb[5];
@@ -504,15 +880,23 @@ fn snap_rect(r: [f32; 4]) -> [f32; 4] {
     // and a rectangle across the left edge came out a pixel wider)
     let snap = |v: f32| (v + 0.5).floor();
     let (x0, y0) = (snap(r[0]), snap(r[1]));
-    let x1 = if r[2] > r[0] { snap(r[2]).max(x0 + 1.0) } else { snap(r[2]) };
-    let y1 = if r[3] > r[1] { snap(r[3]).max(y0 + 1.0) } else { snap(r[3]) };
+    let x1 = if r[2] > r[0] {
+        snap(r[2]).max(x0 + 1.0)
+    } else {
+        snap(r[2])
+    };
+    let y1 = if r[3] > r[1] {
+        snap(r[3]).max(y0 + 1.0)
+    } else {
+        snap(r[3])
+    };
     [x0, y0, x1, y1]
 }
 
 #[cfg(test)]
-mod tests;
-#[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod tests;
 
 /// Panics caught on purpose (a driver wgpu cannot use): see `omsi_cfg::panic_guard`.
 pub use omsi_cfg::panic_guard::{catch, catching};

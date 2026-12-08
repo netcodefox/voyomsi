@@ -5,8 +5,15 @@
 // hidden surface removal as well - for everything it draws, and the heavy shading then
 // ran for every covered layer of the city, not once per pixel.
 override ALPHA_TEST: bool = true;
+// false: a material without PBR data or glass, shaded without those paths' registers.
+override RICH: bool = true;
+// false: no road dirt and no rain drops on vehicle parts (the draw has none to show).
+override DIRT: bool = true;
+// true: the rain films' pipelines, whose every draw is a film - nothing but its code compiled.
+override FILM: bool = false;
 // Multisampled cutout pipelines can turn filtered alpha directly into sample coverage.
 override ALPHA_TO_COVERAGE: bool = false;
+override DETAILED_TREES: bool = false;
 @group(0) @binding(5) var t_shadow: texture_depth_2d;
 @group(0) @binding(6) var s_shadow: sampler_comparison;
 @group(0) @binding(7) var t_shadow_far: texture_depth_2d;
@@ -21,6 +28,14 @@ fn rt_at(frag: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     if (camera.clouds.w < 1.5) {
         return vec4<f32>(1.0, 0.0, -1.0, 0.0);
     }
+    return rt_lookup(frag, world);
+}
+
+// `rt_at` for a caller that has already found the traced lighting on (camera.clouds.w > 1.5).
+// `ao_at` tested it and `rt_at` tested it again the other way round: FXC (DirectX 12 without
+// DXC) then recursed without end in its optimizer on the vanilla scene shader and the game
+// died at its start, `renderer pipelines N has overflowed its stack`.
+fn rt_lookup(frag: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(t_ao));
     let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
     let tol = 0.03 + 0.01 * z;
@@ -49,16 +64,149 @@ fn rt_at(frag: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
     return best;
 }
 
+// Experimental (`rt_gi`, camera.clouds.w 3): the traced global illumination at the picture's
+// size (rt_gi_denoise.wgsl `cs_gi_upsample`): rgb the light the surroundings send back
+// (irradiance, not pre-exposed), a the sky's visibility.
+@group(0) @binding(22) var t_gi: texture_2d<f32>;
+
+// The traced global illumination at a pixel, taken where `rt_at` takes the traced lighting
+// (the texel at this surface's depth, the pixel's own or a neighbour's); a < 0 where there is
+// none for it (the surface is not in the depth prepass, or no ray stood for it): the main
+// pass then lights it as without it.
+fn gi_at(frag: vec2<f32>, world: vec3<f32>) -> vec4<f32> {
+    if (camera.clouds.w < 2.5) {
+        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    }
+    let size = vec2<i32>(textureDimensions(t_ao));
+    let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
+    let tol = 0.03 + 0.01 * z;
+    let px = vec2<i32>(frag);
+    var best = vec2<i32>(-1);
+    var best_d = tol;
+    for (var k = 0; k < 5; k = k + 1) {
+        var o = vec2<i32>(0, 0);
+        switch k {
+            case 1: { o = vec2<i32>(1, 0); }
+            case 2: { o = vec2<i32>(-1, 0); }
+            case 3: { o = vec2<i32>(0, 1); }
+            case 4: { o = vec2<i32>(0, -1); }
+            default: {}
+        }
+        let q = clamp(px + o, vec2<i32>(0), size - vec2<i32>(1));
+        let s = textureLoad(t_ao, q, 0);
+        let d = abs(s.g - z);
+        if (s.g > 0.0 && d < best_d) {
+            best_d = d;
+            best = q;
+        }
+        if (k == 0 && d < tol * 0.3) {
+            break;
+        }
+    }
+    if (best.x < 0) {
+        return vec4<f32>(0.0, 0.0, 0.0, -1.0);
+    }
+    return textureLoad(t_gi, best, 0);
+}
+
 // The ambient occlusion at a pixel of the full picture. It is worked out at half size, and
 // a plain bilinear lookup blended the occlusion of the ground behind an edge with that of
 // the object in front: every wheel, pole and kerb stood in a pale outline on the shaded
 // ground under the bus. Of the four half-size texels around the pixel only those at the
 // pixel's own depth count (a depth-aware upsample); none of them: the closest in depth.
+// The light the surfaces round a point send back to it (irradiance, rgb), packed by
+// ssao.wgsl `bounce_pack` in the AO texture's b and a.
+fn bounce_unpack(t: vec4<f32>) -> vec3<f32> {
+    let y = t.b;
+    let iu = floor(t.a / 32.0 + 0.001);
+    let iv = t.a - iu * 32.0;
+    let r = iu / 31.0 * 2.0 * y;
+    let b = iv / 31.0 * 2.0 * y;
+    let g = max((y - 0.2126 * r - 0.0722 * b) / 0.7152, 0.0);
+    return vec3<f32>(r, g, b);
+}
+
+//DX // The occlusion (x) and the bounced light (yzw) at a pixel, upsampled by depth as `ao_at`.
+//DX fn ao_gi_at(frag: vec2<f32>, world: vec3<f32>, traced: vec4<f32>) -> vec4<f32> {
+//DX     if (camera.clouds.w > 1.5) {
+//DX         return vec4<f32>(select(traced.x, 1.0, traced.w < 0.5), 0.0, 0.0, 0.0);
+//DX     }
+//DX     let size = vec2<i32>(textureDimensions(t_ao));
+//DX     let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
+//DX     let f = frag * 0.5 - vec2<f32>(0.5);
+//DX     let base = vec2<i32>(floor(f));
+//DX     let fr = f - floor(f);
+//DX     let tol = 0.04 + 0.015 * z;
+//DX     var sum = 0.0;
+//DX     var wsum = 0.0;
+//DX     var best = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+//DX     var best_d = 1e9;
+//DX     for (var j = 0; j < 2; j = j + 1) {
+//DX         for (var i = 0; i < 2; i = i + 1) {
+//DX             let c = clamp(base + vec2<i32>(i, j), vec2<i32>(0), size - vec2<i32>(1));
+//DX             let s = textureLoad(t_ao, c, 0);
+//DX             let bw = select(1.0 - fr.x, fr.x, i == 1) * select(1.0 - fr.y, fr.y, j == 1);
+//DX             let dz = abs(s.g - z);
+//DX             let w = bw * (1.0 - smoothstep(0.0, tol, dz)) + 1e-4 * bw;
+//DX             sum = sum + s.r * w;
+//DX             wsum = wsum + w;
+//DX             if (dz < best_d) {
+//DX                 best_d = dz;
+//DX                 best = s;
+//DX             }
+//DX         }
+//DX     }
+//DX     // no AO sample at this surface's depth: the surface is not in the depth prepass (a
+//DX     // door or panel drawn in front of what the AO saw) - the AO behind it must not show
+//DX     if (best_d > tol * 1.5) {
+//DX         return vec4<f32>(1.0, 0.0, 0.0, 0.0);
+//DX     }
+//DX     // (the bounced light is smooth already - the blur pass averaged it - so the tap at this
+//DX     // surface's depth is enough)
+//DX     return vec4<f32>(select(best.r, sum / wsum, wsum > 0.02), bounce_unpack(best));
+//DX }
+
+fn ao_traced_at(frag: vec2<f32>, world: vec3<f32>, traced: vec4<f32>) -> f32 {
+    if (camera.clouds.w > 1.5) {
+        return select(traced.x, 1.0, traced.w < 0.5);
+    }
+    return ao_upsampled(frag, world);
+}
+
+fn bounce_at(frag: vec2<f32>, world: vec3<f32>) -> vec3<f32> {
+    if (camera.clouds.w > 1.5) {
+        return vec3<f32>(0.0);
+    }
+    let size = vec2<i32>(textureDimensions(t_ao));
+    let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
+    let base = vec2<i32>(floor(frag * 0.5 - vec2<f32>(0.5)));
+    var best = base;
+    var best_d = 1e9;
+    for (var j = 0; j < 2; j = j + 1) {
+        for (var i = 0; i < 2; i = i + 1) {
+            let c = clamp(base + vec2<i32>(i, j), vec2<i32>(0), size - vec2<i32>(1));
+            let dz = abs(textureLoad(t_ao, c, 0).g - z);
+            if (dz < best_d) {
+                best_d = dz;
+                best = c;
+            }
+        }
+    }
+    if (best_d > (0.04 + 0.015 * z) * 1.5) {
+        return vec3<f32>(0.0);
+    }
+    return bounce_unpack(textureLoad(t_ao, best, 0));
+}
+
 fn ao_at(frag: vec2<f32>, world: vec3<f32>) -> f32 {
     if (camera.clouds.w > 1.5) {
-        let t = rt_at(frag, world);
+        let t = rt_lookup(frag, world);
         return select(t.x, 1.0, t.w < 0.5);
     }
+    return ao_upsampled(frag, world);
+}
+
+fn ao_upsampled(frag: vec2<f32>, world: vec3<f32>) -> f32 {
     let size = vec2<i32>(textureDimensions(t_ao));
     let z = (camera.view_proj * vec4<f32>(world, 1.0)).w;
     let f = frag * 0.5 - vec2<f32>(0.5);
@@ -119,7 +267,12 @@ fn light_map_mapped(m: vec4<f32>) -> bool {
 // `draw_order_level` and `scene_clip`)
 fn model_matrix(e: u32) -> mat4x4<f32> {
     let k = e * 4u;
-    return mat4x4<f32>(vec4<f32>(models[k].xyz, 0.0), models[k + 1u], models[k + 2u], models[k + 3u]);
+    return mat4x4<f32>(
+        vec4<f32>(models[k].xyz, 0.0),
+        vec4<f32>(models[k + 1u].xyz, 0.0),
+        vec4<f32>(models[k + 2u].xyz, 0.0),
+        models[k + 3u],
+    );
 }
 // x: alpha multiplier, y: visible (0/1), zw: uv offset
 @group(0) @binding(2) var<storage, read> inst_params: array<vec4<f32>>;
@@ -175,9 +328,31 @@ struct MaterialParams {
     // x: [matl_glow] strength (0 = the keyword is not there; the material is its own light -
     // its `t_light` is a greyscale mask of how much shines where, its colour is its own, see
     // the enhanced pass), y an LED panel's share of the `Led glow` ([led_glow_effect],
-    // 1 without it), z/w free
+    // 1 without it), z [matl_emissive]'s scale (see `emission`), w free
     glow: vec4<f32>,
+    // The PBR factors (openOMSI `[matl_metallic]` and the rest, `PbrFactors`): x metalness,
+    // y roughness, z the normal map's strength, w the occlusion map's - each only where its
+    // bit of `base_color.w` is set (`pbr_set`)
+    pbr_factor: vec4<f32>,
+    // rgb the base colour factor (linear); w bits: 1 base colour, 2 metalness, 4 roughness,
+    // 8 normal strength, 16 occlusion strength
+    base_color: vec4<f32>,
+    // [matl_emissive] (`EmissionLight`): rgb its colour (linear), w bits - 1 it shines, 2 its
+    // texture is in `t_light`, 4 physical units, 8 the instance's slot value scales it, 16
+    // that value carries its temperature; its scale is `glow.z`
+    emission: vec4<f32>,
 };
+
+// Whether the material's commands set the PBR factor of bit `b` (see `base_color.w`).
+fn pbr_set(b: u32) -> bool {
+    return RICH && (u32(material.base_color.w + 0.5) & b) != 0u;
+}
+
+// Whether a PBR map or factor says how the material reflects (its roughness or metalness):
+// it mirrors the probe as an envmapped one does.
+fn pbr_reflective() -> bool {
+    return RICH && (material.pbr.z > 0.5 || material.pbr.w > 0.5 || pbr_set(6u));
+}
 @group(1) @binding(2) var<uniform> material: MaterialParams;
 @group(1) @binding(3) var t_trans: texture_2d<f32>;
 @group(1) @binding(4) var t_night: texture_2d<f32>;
@@ -193,17 +368,23 @@ struct MaterialParams {
 // the opposite edge of the SAME tile, opening grass seams even when adjacent masks
 // agree. The diffuse/detail textures still repeat through s_diffuse.
 fn sample_transmap(uv: vec2<f32>) -> vec4<f32> {
+    return sample_transmap_bias(uv, camera.lod.x);
+}
+
+// (`bias`: FSR 1's mip bias for the picture, `camera.lod`; 0 for the shadow and rain maps,
+// drawn at their own size)
+fn sample_transmap_bias(uv: vec2<f32>, bias: f32) -> vec4<f32> {
     if (material.extra.x > 0.5 || material.wipe_bounds.z != 0.0) {
-        return textureSample(t_trans, s_tile, uv);
+        return textureSampleBias(t_trans, s_tile, uv, bias);
     }
-    return textureSample(t_trans, s_diffuse, uv);
+    return textureSampleBias(t_trans, s_diffuse, uv, bias);
 }
 
 fn sample_nightmap(uv: vec2<f32>) -> vec4<f32> {
     if (material.extra.x > 0.5) {
-        return textureSample(t_night, s_tile, uv);
+        return textureSampleBias(t_night, s_tile, uv, camera.lod.x);
     }
-    return textureSample(t_night, s_diffuse, uv);
+    return textureSampleBias(t_night, s_diffuse, uv, camera.lod.x);
 }
 
 // Some vehicle lamps use a clear diffuse placeholder and put the entire lit
@@ -248,7 +429,7 @@ fn tex_address(uv: vec2<f32>) -> vec2<f32> {
 }
 
 fn reflection_mask(uv: vec2<f32>, diffuse_a: f32) -> f32 {
-    let mask = textureSample(t_envmask, s_diffuse, uv).a;
+    let mask = textureSampleBias(t_envmask, s_diffuse, uv, camera.lod.x).a;
     return select(diffuse_a, mask, has_env_mask());
 }
 
@@ -274,9 +455,9 @@ fn omsi_texture_factor(factor: f32, light: vec3<f32>) -> vec3<f32> {
 // reflection at every seam.
 fn bump_offset(uv: vec2<f32>) -> vec2<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(t_bump));
-    let h = textureSample(t_bump, s_diffuse, uv).a;
-    let hx = textureSample(t_bump, s_diffuse, uv + vec2<f32>(texel.x, 0.0)).a;
-    let hy = textureSample(t_bump, s_diffuse, uv + vec2<f32>(0.0, texel.y)).a;
+    let h = textureSampleBias(t_bump, s_diffuse, uv, camera.lod.x).a;
+    let hx = textureSampleBias(t_bump, s_diffuse, uv + vec2<f32>(texel.x, 0.0), camera.lod.x).a;
+    let hy = textureSampleBias(t_bump, s_diffuse, uv + vec2<f32>(0.0, texel.y), camera.lod.x).a;
     return clamp(vec2<f32>(h - hx, h - hy) * 2.0, vec2<f32>(-1.0), vec2<f32>(1.0)) * material.bump.x;
 }
 

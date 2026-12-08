@@ -1,7 +1,7 @@
 import { html, useState, useEffect } from '../../vendor/preact-htm.js';
 import { useStore } from '../store.js';
 import { t } from '../i18n.js';
-import { call } from '../api.js';
+import { call, onPhone } from '../api.js';
 import { Icon } from '../icons.js';
 import { Button, Field, Input, Select, Toggle, Segmented, Slider } from '../ui.js';
 import { choose, realTime, realDate, weatherName, weatherOfItsOwn } from '../data.js';
@@ -13,6 +13,16 @@ function WeatherTile({ on, icon, name, sub, title, onClick }) {
     <${Icon} name=${icon} size=${22} />
     <span class="grow"><b>${name}</b>${sub && html`<span>${sub}</span>`}</span>
   </button>`;
+}
+
+export function CabinTemperatureOption() {
+  const s = useStore();
+  const c = s.choice;
+  const temperature = s.settings?.units === 'us' ? '72°F' : '22°C';
+  return html`<div class="stack" style="gap:4px">
+    <${Toggle} checked=${c.comfortable_cabin_on_start} onChange=${(comfortable_cabin_on_start) => choose({ comfortable_cabin_on_start })} label="Start with a comfortable cabin temperature" />
+    <div class="muted small">${t('Sets the cabin to {temperature} when starting a drive.', { temperature })}</div>
+  </div>`;
 }
 
 function Weather() {
@@ -80,6 +90,7 @@ export function DayStep() {
       ? html`<div class="stack" style="gap:10px">
           <div class="muted small">${t('Set by {server}', { server: srv.name || c.lan_addr })}</div>
           <dl class="facts">
+            ${srv.date && html`<dt>${t('Date')}</dt><dd>${srv.date}</dd>`}
             <dt>${t('Time')}</dt><dd>${srv.time || '-'}</dd>
             <dt>${t('Weather')}</dt><dd>${srv.weather || t("the map's (the server's)")}</dd>
           </dl>
@@ -104,7 +115,7 @@ export function DayStep() {
           <${Segmented} full value=${c.season} options=${SEASONS} onChange=${(v) => setSeason(v, c.phase)} />
         </${Field}>
         ${c.season !== 'auto' && html`<${Segmented} full value=${c.phase} options=${PHASES} onChange=${(p) => setSeason(c.season, p)} />`}`}
-    <${Slider} label="Cars around" value=${c.traffic} min=${0} max=${120} step=${1} onChange=${(traffic) => choose({ traffic })} format=${(v) => (v ? String(Math.round(v)) : t('None'))} />
+    <${Slider} label="Cars around" value=${c.traffic} min=${0} max=${onPhone ? 120 : 300} step=${1} onChange=${(traffic) => choose({ traffic })} format=${(v) => (v ? String(Math.round(v)) : t('None'))} />
     <div class="toggles-2">
       ${[
         ['passengers', 'Passengers', 'People wait at the stops and ride along'],
@@ -114,6 +125,7 @@ export function DayStep() {
       ].map(([key, label, help]) => html`<div title=${t(help)}><${Toggle} checked=${c[key]} onChange=${(v) => choose({ [key]: v })} label=${label} /></div>`)}
     </div>
     ${!joined && html`<${Weather} />`}
+    <${CabinTemperatureOption} />
     ${picking && html`<${DatePicker} value=${c.date} onClose=${() => setPicking(false)} onPick=${(date) => (setPicking(false), choose({ date, season: 'auto', own_date: null }))} />`}
   </div>`;
 }

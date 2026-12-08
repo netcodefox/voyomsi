@@ -31,6 +31,9 @@ forbid omsi-render omsi-vehicle
 
 # File formats and content stay below the simulation and presentation.
 forbid omsi-cfg omsi-*
+# The independent publisher format has no game dependencies; cfg supplies its VFS adapter.
+allow omsi-cfg omsi-pack
+forbid omsi-pack omsi-*
 forbid omsi-o3d omsi-sim
 forbid omsi-o3d omsi-render
 forbid omsi-texture omsi-sim
@@ -140,6 +143,13 @@ forbid omsi-lan omsi-audio
 forbid omsi-lan omsi-ui
 forbid omsi-lan omsi-launcher-*
 
+forbid omsi-remote omsi-render
+forbid omsi-remote omsi-audio
+forbid omsi-remote omsi-ui
+forbid omsi-remote omsi-net
+forbid omsi-remote omsi-lan
+forbid omsi-remote omsi-launcher-*
+
 # The platform services (updates, presence) know nothing of the game: no simulation, drawing,
 # sound or network sessions.
 forbid omsi-platform omsi-sim
@@ -185,8 +195,8 @@ forbid omsi-guard omsi-scene
 forbid omsi-guard omsi-audio
 forbid omsi-guard omsi-launcher-model
 
-# Lines of Rust in crates/omsi-app (may grow 2 % past this; lower with --update).
-app-lines 80000
+# Net lines of Rust (added minus removed) a change may add to crates/omsi-app, its tests aside.
+app-growth 300
 
 # The ticket printer and IBIS on a tablet: the bus as the simulation has it, its displays drawn
 # on the CPU from the bus's own textures, served in the home network. No renderer, sound,

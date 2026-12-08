@@ -4,30 +4,43 @@ struct Surface {
     albedo: vec3<f32>,
     f0: vec3<f32>,
     rough: f32,
+    // what the specular reflection leaves the diffuse part (`spec_ms`), and the factor
+    // that gives the specular lobe back the light of its multiple scattering
+    kd: vec3<f32>,
+    comp: f32,
 };
 
-// How much of street lamp `li` reaches the point (1 for a lamp without a shadow map): its
-// map is one of the tiles under the far shadow map (lib.rs `LampShadow`), looking down from
-// the lamp's head; a few taps of it soften the edge, as the lamp's glowing bowl does.
-// (the player's headlamps - marked so, see `light_marks` - share the tile marked -2: one
-// map from between them along the road, lib.rs `passes::headlamp_shadow`; it is read once
-// for the pair, `own_shadow`)
+// How much of lamp `li` reaches the point (1 for a lamp without a shadow map): its map is
+// one of the tiles under the far shadow map (lib.rs `LampShadow`), which the light's record
+// names (`light_marks`): looking down from a street lamp's head, or along the road from a
+// vehicle's headlamps; a few taps of it soften the edge, as the lamp's glowing bowl does.
+// (the player's headlamps - marked so - share one map from between them along the road,
+// `passes::headlamp_shadow`; it is read once for the pair, `own_shadow`)
 var<private> own_shadow: f32;
 fn lamp_shadow_at(li: u32, p: vec3<f32>, n: vec3<f32>, thin: bool) -> f32 {
-    var k = 4u;
-    let own = light_marks(lights[li]).x > 0.5;
-    for (var j = 0u; j < 4u; j = j + 1u) {
-        if ((camera.lamp_shadow[j] >= 0.0 && u32(camera.lamp_shadow[j]) == li) || (own && camera.lamp_shadow[j] < -1.5)) {
-            k = j;
-        }
-    }
-    if (k > 3u) {
+    let marks = light_marks(lights[li]);
+    let own = marks.x > 0.5;
+    if (marks.z < 0.5) {
         return 1.0;
     }
+    var k = u32(marks.z - 0.5);
     if (own && own_shadow >= 0.0) {
         return own_shadow;
     }
-    let d = distance(p, lights[li].pos.xyz);
+    let to_lamp = p - lights[li].pos.xyz;
+    // a lamp that shines every way has a block of six tiles, one a direction (+x -x +y -y +z -z,
+    // lib.rs `CUBE_SLOTS`): the one the lit point lies in
+    if (k >= 44u) {
+        let a = abs(to_lamp);
+        var face = select(5u, 4u, to_lamp.z > 0.0);
+        if (a.x >= a.y && a.x >= a.z) {
+            face = select(1u, 0u, to_lamp.x > 0.0);
+        } else if (a.y >= a.z) {
+            face = select(3u, 2u, to_lamp.y > 0.0);
+        }
+        k = k + face;
+    }
+    let d = length(to_lamp);
     // (off the surface by a texel or so of the map there; a leaf card towards the lamp)
     let off = select(n * (0.03 + 0.012 * d), normalize(lights[li].pos.xyz - p) * 0.3, thin);
     let q = camera.lamp_view_proj[k] * vec4<f32>(p + off, 1.0);
@@ -38,35 +51,174 @@ fn lamp_shadow_at(li: u32, p: vec3<f32>, n: vec3<f32>, thin: bool) -> f32 {
     if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z >= 1.0 || ndc.z <= 0.0) {
         return 1.0;
     }
+
     let tuv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let dims = vec2<f32>(textureDimensions(t_shadow_far));
-    let tile = dims.x * 0.25;
-    // (the tile's texels in the atlas's terms, kept a texel off its edges)
-    let tx = clamp(tuv * tile, vec2<f32>(1.5), vec2<f32>(tile - 1.5));
-    let base = vec2<f32>(f32(k) * tile, dims.x) + tx;
+    // (the far map's texture: its width, its height with the tiles under it; the tile's
+    // texels in the atlas's terms, kept a texel off its edges)
+    let dims = vec2<f32>(1.0 / camera.shadow.y, camera.lamp_atlas.z);
+    let tile = camera.lamp_atlas.x;
+    let cols = camera.lamp_atlas.y;
+    // Keep the entire PCF footprint in this tile (1.25 texel offset plus
+    // the comparison sampler's half-texel reach).
+    let tx = clamp(tuv * tile, vec2<f32>(1.75), vec2<f32>(tile - 1.75));
+    let base = vec2<f32>(f32(k % u32(cols)) * tile, dims.x + f32(k / u32(cols)) * tile) + tx;
+    // (nine taps; a saloon's lamp - tiles 28 on - four: its tile's texels are three centimetres
+    // and every pixel of a saloon takes a handful of lamps)
+    // (two loops of fixed bounds: one bounded by the tile's kind was not unrolled)
+    let saloon = k >= 28u && k < 44u;
+    let zr = ndc.z - 0.00002;
     var sum = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let a = (base + vec2<f32>(f32(x), f32(y)) * 1.25) / dims;
-            sum = sum + textureSampleCompareLevel(t_shadow_far, s_shadow, a, ndc.z - 0.00002);
+    var taps = 9.0;
+    if (saloon) {
+        for (var y = 0; y <= 1; y = y + 1) {
+            for (var x = 0; x <= 1; x = x + 1) {
+                let a = (base + (vec2<f32>(f32(x), f32(y)) - vec2<f32>(0.5)) * 1.25) / dims;
+                sum = sum + textureSampleCompareLevel(t_shadow_far, s_shadow, a, zr);
+            }
+        }
+        taps = 4.0;
+    } else {
+        for (var y = -1; y <= 1; y = y + 1) {
+            for (var x = -1; x <= 1; x = x + 1) {
+                let a = (base + vec2<f32>(f32(x), f32(y)) * 1.25) / dims;
+                sum = sum + textureSampleCompareLevel(t_shadow_far, s_shadow, a, zr);
+            }
         }
     }
+    let lit = sum / taps;
     if (own) {
-        own_shadow = sum / 9.0;
+        own_shadow = lit;
     }
-    return sum / 9.0;
+    return lit;
+}
+
+const CABIN_FILL: f32 = 0.2;
+// Past this distance (m) a saloon lamp's light is weak against the nearer ones' and its
+// shadow is not looked up: it counts as unshadowed.
+const CABIN_SHADOW_REACH: f32 = 3.5;
+
+// How a saloon lamp's light reaches a surface turned at `c` (the cosine) to it: a tube's
+// length lights what faces a little away from its middle too.
+fn cabin_wrap(c: f32) -> f32 {
+    return clamp((c + 0.3) / 1.3, 0.0, 1.0);
+}
+
+// The saloon's lamps in the Enhanced picture. A bus's saloon lights are tubes and long
+// diffusers along the ceiling, not points: a point's inverse square burnt the ceiling round
+// every lamp white and left the seats and the floor a metre and a half below it dim, a
+// lit ceiling over a dark saloon. A line source falls off as 1/d near it and as 1/d² only
+// far away; its light also reaches round onto what faces a little away from it (the tube's
+// length). The classic picture keeps Omsi.exe's point lights (`interior_lamps`).
+fn interior_lamps_area(p: vec3<f32>, n: vec3<f32>, code: f32) -> vec3<f32> {
+    if (code < 1.0) {
+        return vec3<f32>(1.0, 0.96, 0.84) * clamp(code, 0.0, 1.0);
+    }
+    let c = u32(code + 0.5);
+    let first = c >> 6u;
+    let count = c & 63u;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let l = lights[first + i];
+        let r = l.extra.w;
+        let d = l.pos.xyz - p;
+        let dist2 = max(dot(d, d), 1e-4);
+        if (l.color.w <= 0.0 || dist2 >= r * r) {
+            continue;
+        }
+        let core = max(l.extra.y, 0.01);
+        let dist = sqrt(dist2);
+        // (flat within the tube's own length, an inverse square beyond it - half as much
+        // again as a point of the same core far off, the tube's length)
+        let att = 1.5 * core * core / (dist2 + 0.5 * core * core);
+        let ndl = cabin_wrap(dot(n, d / dist));
+        sum = sum + l.color.rgb * l.color.w * att * ndl;
+    }
+    // (a soft knee towards white instead of a hard stop: what lies right under a lamp keeps
+    // a trace of its shading)
+    return min(sum / (vec3<f32>(1.0) + 0.25 * sum), vec3<f32>(1.25));
+}
+
+// One tap of a saloon lamp's shadow tile at `p` (see `lamp_shadow_at`, which takes four).
+fn cabin_lamp_shadow(li: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let marks = light_marks(lights[li]);
+    if (marks.z < 0.5) {
+        return 1.0;
+    }
+    let k = u32(marks.z - 0.5);
+    let d = length(p - lights[li].pos.xyz);
+    let q = camera.lamp_view_proj[k] * vec4<f32>(p + n * (0.03 + 0.012 * d), 1.0);
+    if (q.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = q.xyz / q.w;
+    if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0 || ndc.z >= 1.0 || ndc.z <= 0.0) {
+        return 1.0;
+    }
+    let tuv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let dims = vec2<f32>(1.0 / camera.shadow.y, camera.lamp_atlas.z);
+    let tile = camera.lamp_atlas.x;
+    let cols = camera.lamp_atlas.y;
+    let tx = clamp(tuv * tile, vec2<f32>(1.0), vec2<f32>(tile - 1.0));
+    let base = vec2<f32>(f32(k % u32(cols)) * tile, dims.x + f32(k / u32(cols)) * tile) + tx;
+    return textureSampleCompareLevel(t_shadow_far, s_shadow, base / dims, ndc.z - 0.00002);
+}
+
+// How much of the player's saloon lamps' light reaches a point past what stands in it, 1 where
+// nothing does: each lamp that has a shadow map (`camera.cabin_lamps`: the first sixteen, by
+// their records in the light buffer, -1 for none) weighs by what it would give the point
+// unshadowed. The saloon's meshes are lit by the sets of lamps their models name and by light
+// maps made for the lamps; this is what lets a handrail or a seat shade what it stands over
+// in both.
+fn cabin_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    var open_light = 0.0;
+    var seen_light = 0.0;
+    // (the first eight: the strongest by the camera, see `cabin_tiles`; the rest light the
+    // far end of a long saloon, where the near ones' shadows are what is seen)
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        let at = camera.cabin_lamps[i / 4u][i % 4u];
+        if (at < 0.0) {
+            break;
+        }
+        let li = u32(at);
+        let l = lights[li];
+        let d = l.pos.xyz - p;
+        let dist2 = max(dot(d, d), 1e-4);
+        let ndl = cabin_wrap(dot(n, d * inverseSqrt(dist2)));
+        if (ndl <= 0.0 || l.color.w <= 0.0) {
+            continue;
+        }
+        let core = max(l.extra.y, 0.01);
+        let share = (l.color.r + l.color.g + l.color.b) * l.color.w * core * core / (dist2 + 0.5 * core * core) * ndl;
+        open_light = open_light + share;
+        // (one filtered tap a lamp: the saloon's tiles are a few centimetres a texel, and the
+        // comparison sampler's own bilinear filter is soft enough there; nine or four taps
+        // for every lamp of every saloon pixel cost the main pass half a millisecond)
+        var vis = 1.0;
+        if (dist2 < CABIN_SHADOW_REACH * CABIN_SHADOW_REACH) {
+            vis = cabin_lamp_shadow(li, p, n);
+        }
+        seen_light = seen_light + share * vis;
+    }
+    // (the light a closed room's lining sends back where the lamps do not reach: a saloon's
+    // walls, ceiling and seats, a third reflecting, lit by the lamps again and again - about
+    // a fifth of what the lit parts have)
+    let direct = clamp(seen_light / max(open_light, 1e-6), 0.0, 1.0);
+    return select(1.0, mix(CABIN_FILL, 1.0, direct), open_light > 1e-4);
 }
 
 // A light cookie layer's texels a side (lib.rs `cookies::COOKIE_SIZE`).
 const COOKIE_SIZE: u32 = 32u;
 
 // The enhanced path's marks on a light (lib.rs `prepare_lights`, carried in `pos.w` below
-// zero): x 1 for one of the player's headlamps, y 1 + the layer of its beam's picture
-// (0: none).
-fn light_marks(l: PointLight) -> vec2<f32> {
+// zero, in steps of 32 for its tile and the low bits below): x 1 for one of the player's
+// headlamps, y 1 + the layer of its beam's picture (0: none), z 1 + its shadow map's tile
+// (0: none, see `LAMP_MARK`).
+fn light_marks(l: PointLight) -> vec3<f32> {
     let m = max(-l.pos.w, 0.0);
-    let own = select(0.0, 1.0, m > 15.5);
-    return vec2<f32>(own, m - own * 16.0);
+    let tile = floor(m / 32.0);
+    let rest = m - tile * 32.0;
+    let own = select(0.0, 1.0, rest > 15.5);
+    return vec3<f32>(own, rest - own * 16.0, tile);
 }
 
 // A light cookie's texel (x, y) of the layer whose records start at `base`.
@@ -108,7 +260,7 @@ var<private> lamp_ground: vec3<f32>;
 // `film`: a wet road's film of water - x how much of the surface it is (0: none), y how
 // rough it is, z the share of it that mirrors - with which the lamps are reflected as the
 // sky is (`refl_rough`, `wet_share` in fs_enhanced), not by the dry surface's own lobe.
-fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, sf: Surface, thin: bool, shadows: bool, film: vec3<f32>) -> vec3<f32> {
+fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, sf: Surface, thin: bool, shadows: bool, film: vec3<f32>, back: bool) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     lamp_ground = vec3<f32>(0.0);
     own_shadow = -1.0;
@@ -130,6 +282,7 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, sf: Surface, thin: bool,
     let a = max(sf.rough * sf.rough, 0.02);
     let a_film = max(film.y * film.y, 0.02);
     let nv = max(dot(n, v), 1e-4);
+    let facing = select(1.0, 0.0, back);
     let base = (u32(y) * side + u32(x)) * CELL_CAP;
     for (var j = 0u; j < CELL_CAP; j = j + 1u) {
         let li = grid[base + j];
@@ -158,7 +311,7 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, sf: Surface, thin: bool,
         // (a lamp's picture of its beam: its colour that way, see `cookie_light`)
         var tint = vec3<f32>(1.0);
         if (l.extra.z != 0.0) {
-            e = headlamp(-ld, l.dir.xyz, l.extra.z > 0.0) / max(dist2, 0.3) * window;
+            e = headlamp_road(-ld, l.dir.xyz, l.extra.z > 0.0) / max(dist2, 0.3) * window;
         } else if (l.dir.w > -1.5) {
             let cd = dot(-ld, l.dir.xyz);
             if (light_marks(l).y > 0.5) {
@@ -202,9 +355,13 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, sf: Surface, thin: bool,
         let fr = f_schlick(sf.f0, dot(v, h));
         var spec = d_ggx(nh, a) * v_smith(nv, nl, a) * fr;
         if (film.x > 0.0) {
-            spec = mix(spec, d_beckmann(nh, a_film) * v_smith(nv, nl, a_film) * fr * film.z, film.x);
+            // The road beam has a finite emitting area. Broaden its wet-road
+            // highlight so a point-source peak cannot wash out the asphalt.
+            let a_wet = select(a_film, max(a_film, 0.09), l.extra.z != 0.0);
+            spec = mix(spec, d_beckmann(nh, a_wet) * v_smith(nv, nl, a_wet) * fr * film.z, film.x);
         }
-        sum = sum + irr * nl * (sf.albedo / PI + spec);
+        spec = spec * facing * sf.comp;
+        sum = sum + irr * nl * (sf.albedo / PI * sf.kd + spec);
     }
     // What the lit ground throws back up: a diffuse reflector of the street's albedo (asphalt
     // and paving about 0.18, under water darker, fresh snow 0.75), seen by a surface over the
@@ -214,7 +371,11 @@ fn lamp_light(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, sf: Surface, thin: bool,
     let snow = clamp(enh.weather.y, 0.0, 1.0);
     let rho = mix(0.18, 0.75, snow) * mix(1.0, 0.6, clamp(enh.weather.x, 0.0, 1.0) * (1.0 - snow));
     let seen = select((1.0 - clamp(n.z, -1.0, 1.0)) * 0.5, 0.5, thin);
-    sum = sum + ground_e * rho * seen * sf.albedo / PI;
+    // (the traced global illumination, `rt_gi`, brings this light back itself: the lamps
+    // light its rays' hits on the ground)
+    if (camera.clouds.w < 2.5) {
+        sum = sum + ground_e * rho * seen * sf.albedo / PI;
+    }
     lamp_ground = ground_e * rho / PI;
     return sum;
 }

@@ -14,7 +14,10 @@ const MAX_BLOB: usize = MAX_BYTES * 2 + 64;
 const MAX_TEXTURES: usize = 64;
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
 const WINDOW: usize = 16;
+// Leave room for poses, voice and other applications sharing the uplink.
+const DEFAULT_PACKET_BUDGET: usize = 8;
 const RETRY: f32 = 0.25;
+const MAX_RETRY: f32 = 2.0;
 const SUBSCRIBE: u8 = 0;
 const DATA: u8 = 1;
 const PART_ACK: u8 = 2;
@@ -40,7 +43,7 @@ fn image_len(w: u32, h: u32) -> Option<usize> {
     (w > 0 && h > 0 && n <= MAX_BYTES).then_some(n)
 }
 
-/// A complete, committed image ready for the renderer. The wire carried only its delta.
+/// A complete, committed image ready for the renderer.
 #[derive(Clone, Debug)]
 pub struct Incoming {
     pub owner: u32,
@@ -65,17 +68,28 @@ fn encode_image(image: &Image, previous: Option<&Image>) -> Option<Vec<u8>> {
     raw.extend(image.height.to_le_bytes());
     raw.push(u8::from(image.mipmaps));
     if let Some(p) = previous {
+        let pixels = image.rgba.len() / 4;
+        let changed = |pixel: usize| {
+            let start = pixel * 4;
+            image.rgba[start..start + 4] != p.rgba[start..start + 4]
+        };
         let mut pixel = 0;
-        while pixel < image.rgba.len() / 4 {
-            if image.rgba[pixel * 4..pixel * 4 + 4] == p.rgba[pixel * 4..pixel * 4 + 4] {
+        while pixel < pixels {
+            if !changed(pixel) {
                 pixel += 1;
                 continue;
             }
             let first = pixel;
-            while pixel < image.rgba.len() / 4
-                && image.rgba[pixel * 4..pixel * 4 + 4] != p.rgba[pixel * 4..pixel * 4 + 4]
-            {
+            while pixel < pixels && changed(pixel) {
                 pixel += 1;
+            }
+            // A run header costs eight bytes; including one unchanged RGBA pixel
+            // costs only four. Coalesce those gaps before compression.
+            while pixel + 1 < pixels && changed(pixel + 1) {
+                pixel += 2;
+                while pixel < pixels && changed(pixel) {
+                    pixel += 1;
+                }
             }
             raw.extend((first as u32).to_le_bytes());
             raw.extend(((pixel - first) as u32).to_le_bytes());
@@ -84,24 +98,66 @@ fn encode_image(image: &Image, previous: Option<&Image>) -> Option<Vec<u8>> {
     } else {
         raw.extend(image.rgba.as_slice());
     }
-    let mut compressor = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    compressor.write_all(&raw).ok()?;
-    let compressed = compressor.finish().ok()?;
+    let mut compressed = compress_image_bytes(&raw)?;
+    // Dense/fragmented deltas may cost more than an independently compressed full
+    // image. Both representations already exist in the wire format. Avoid a second
+    // compression pass for sparse updates and keep whichever is smaller otherwise.
+    if previous.is_some() && raw.len() >= (10 + image.rgba.len()) / 2 {
+        raw[0] = 1;
+        raw.truncate(10);
+        raw.extend(image.rgba.as_slice());
+        match compress_image_bytes(&raw) {
+            Some(full) if full.len() < compressed.len() => compressed = full,
+            _ => {}
+        }
+    }
     (compressed.len() <= MAX_BLOB).then_some(compressed)
 }
 
+fn compress_image_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut compressor = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    compressor.write_all(raw).ok()?;
+    compressor.finish().ok()
+}
+
+fn encode_reference(image: &Image, key: [u8; 32]) -> Option<Vec<u8>> {
+    let mut raw = vec![2];
+    raw.extend(image.width.to_le_bytes());
+    raw.extend(image.height.to_le_bytes());
+    raw.push(u8::from(image.mipmaps));
+    raw.extend(key);
+    let mut compressor = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+    compressor.write_all(&raw).ok()?;
+    compressor.finish().ok()
+}
+
+#[cfg(test)]
 fn decode_image(blob: &[u8], previous: Option<&Image>) -> Option<Image> {
+    decode_cached_image(blob, previous, &BTreeMap::new())
+}
+
+fn decode_cached_image(
+    blob: &[u8],
+    previous: Option<&Image>,
+    cache: &BTreeMap<[u8; 32], Image>,
+) -> Option<Image> {
     let mut raw = Vec::new();
     flate2::read::ZlibDecoder::new(blob)
         .take((MAX_BLOB + 1) as u64)
         .read_to_end(&mut raw)
         .ok()?;
-    if raw.len() < 10 || raw.len() > MAX_BLOB || raw[0] > 1 || raw[9] > 1 {
+    if raw.len() < 10 || raw.len() > MAX_BLOB || raw[0] > 2 || raw[9] > 1 {
         return None;
     }
     let width = u32::from_le_bytes(raw[1..5].try_into().ok()?);
     let height = u32::from_le_bytes(raw[5..9].try_into().ok()?);
     let n = image_len(width, height)?;
+    if raw[0] == 2 {
+        let key: [u8; 32] = raw.get(10..)?.try_into().ok()?;
+        let image = cache.get(&key)?;
+        return ((image.width, image.height, image.mipmaps) == (width, height, raw[9] != 0))
+            .then(|| image.clone());
+    }
     let mut rgba;
     if raw[0] == 1 {
         if raw.len() != 10 + n {
@@ -151,7 +207,11 @@ pub(crate) struct Address {
 }
 
 pub(crate) fn address(data: &[u8], protocol: u8) -> Option<Address> {
-    if data.len() < HEADER || data[0] != MAGIC || data[1] != protocol || data[2] > RETRY_ALL {
+    address_with_magic(data, protocol, MAGIC)
+}
+
+pub(crate) fn address_with_magic(data: &[u8], protocol: u8, magic: u8) -> Option<Address> {
+    if data.len() < HEADER || data[0] != magic || data[1] != protocol || data[2] > RETRY_ALL {
         return None;
     }
     Some(Address {
@@ -182,9 +242,11 @@ struct Transfer {
     seq: u32,
     index: u16,
     image: Image,
-    blob: Vec<u8>,
+    blob: Arc<Vec<u8>>,
     acked: Vec<bool>,
-    sent: Vec<f32>,
+    retry_at: Vec<f32>,
+    retry_delay: Vec<f32>,
+    reference: bool,
 }
 struct Sender {
     epoch: u64,
@@ -203,6 +265,7 @@ struct Assembly {
     chunks: Vec<Option<Vec<u8>>>,
 }
 struct Receiver {
+    reference_wait: Option<(u32, f32)>,
     epoch: Option<u64>,
     table: u32,
     cookie: u64,
@@ -213,6 +276,9 @@ struct Receiver {
 }
 
 pub struct Sync {
+    references: Vec<Option<[u8; 32]>>,
+    reusable: BTreeMap<[u8; 32], Image>,
+    packet_budget: usize,
     local: Option<(u32, Vec<Option<Image>>)>,
     senders: BTreeMap<u32, Sender>,
     receivers: BTreeMap<u32, Receiver>,
@@ -230,6 +296,9 @@ impl Default for Sync {
         // generations increase within an owner, so delayed packets cannot reset a copy.
         let seed = crate::random_session_id() & (u64::MAX >> 1);
         Self {
+            references: Vec::new(),
+            reusable: BTreeMap::new(),
+            packet_budget: DEFAULT_PACKET_BUDGET,
             local: None,
             senders: BTreeMap::new(),
             receivers: BTreeMap::new(),
@@ -244,6 +313,30 @@ impl Default for Sync {
 }
 
 impl Sync {
+    /// Optional content references for freetex only. The caller computes identities and
+    /// supplies trusted local images off the game thread. A cache miss retries as pixels.
+    pub fn set_references(
+        &mut self,
+        references: Vec<Option<[u8; 32]>>,
+        reusable: BTreeMap<[u8; 32], Image>,
+    ) {
+        self.references = references.into_iter().take(MAX_TEXTURES).collect();
+        self.reusable.clear();
+        let mut bytes = 0;
+        for (key, image) in reusable {
+            if image.valid() && bytes + image.rgba.len() <= MAX_RETAINED {
+                bytes += image.rgba.len();
+                self.reusable.insert(key, image);
+            }
+        }
+    }
+    /// Aggregate data-packet budget per 50 ms, shared fairly by all subscribers.
+    pub fn with_packet_budget(packets: usize) -> Self {
+        Self {
+            packet_budget: packets.clamp(1, 32),
+            ..Self::default()
+        }
+    }
     pub fn set_local(&mut self, table: u32, images: Vec<Option<Image>>) {
         if images.len() > MAX_TEXTURES
             || images.iter().flatten().any(|i| !i.valid())
@@ -276,6 +369,7 @@ impl Sync {
         self.receivers.insert(
             owner,
             Receiver {
+                reference_wait: None,
                 epoch: None,
                 table,
                 cookie,
@@ -304,7 +398,7 @@ impl Sync {
         std::mem::take(&mut self.incoming).into_values().collect()
     }
 
-    pub(crate) fn tick(&mut self, protocol: u8, id: u32, dt: f32) -> Vec<Vec<u8>> {
+    pub fn tick(&mut self, protocol: u8, id: u32, dt: f32) -> Vec<Vec<u8>> {
         self.clock += dt.clamp(0.0, 0.5);
         self.acc += dt.clamp(0.0, 0.5);
         if self.acc < 0.05 {
@@ -339,7 +433,10 @@ impl Sync {
             return out;
         };
         let peers: Vec<u32> = self.senders.keys().copied().collect();
-        let mut budget = 32;
+        let mut budget = self.packet_budget;
+        // New subscribers often need the same full image. Compress it once per
+        // tick and share immutable bytes; keep the existing conservative limits.
+        let mut initial_images: BTreeMap<usize, Arc<Vec<u8>>> = BTreeMap::new();
         let mut retained = self
             .senders
             .values()
@@ -359,13 +456,32 @@ impl Sync {
                     let Some(image) = &images[index] else {
                         continue;
                     };
-                    let Some(blob) = encode_image(image, tx.baseline[index].as_ref()) else {
+                    if tx.baseline[index].as_ref() == Some(image) {
+                        continue;
+                    }
+                    let reference = self.references.get(index).copied().flatten();
+                    let initial = reference.is_none() && tx.baseline[index].is_none();
+                    let blob = if initial {
+                        initial_images
+                            .get(&index)
+                            .cloned()
+                            .or_else(|| encode_image(image, None).map(Arc::new))
+                    } else {
+                        reference
+                            .and_then(|key| encode_reference(image, key))
+                            .or_else(|| encode_image(image, tx.baseline[index].as_ref()))
+                            .map(Arc::new)
+                    };
+                    let Some(blob) = blob else {
                         continue;
                     };
                     if retained + blob.len() > MAX_RETAINED {
                         continue;
                     }
                     retained += blob.len();
+                    if initial {
+                        initial_images.insert(index, Arc::clone(&blob));
+                    }
                     let Some(seq) = tx.seq.checked_add(1) else {
                         break;
                     };
@@ -377,17 +493,19 @@ impl Sync {
                         image: image.clone(),
                         blob,
                         acked: vec![false; chunks],
-                        sent: vec![f32::NEG_INFINITY; chunks],
+                        retry_at: vec![f32::NEG_INFINITY; chunks],
+                        retry_delay: vec![RETRY; chunks],
+                        reference: reference.is_some(),
                     });
                     break;
                 }
             }
             let Some(p) = &mut tx.pending else { continue };
             let mut in_flight = p
-                .sent
+                .retry_at
                 .iter()
                 .zip(&p.acked)
-                .filter(|(at, ack)| !**ack && self.clock - **at < RETRY)
+                .filter(|(at, ack)| !**ack && self.clock < **at)
                 .count();
             let committed = p.acked.iter().all(|x| *x);
             for part in 0..p.acked.len() {
@@ -396,7 +514,7 @@ impl Sync {
                 }
                 // If the final commit ACK was lost, retransmit one fragment to elicit it.
                 if (p.acked[part] && !(committed && part == p.acked.len() - 1))
-                    || self.clock - p.sent[part] < RETRY
+                    || self.clock < p.retry_at[part]
                 {
                     continue;
                 }
@@ -422,7 +540,8 @@ impl Sync {
                     },
                     &payload,
                 ));
-                p.sent[part] = self.clock;
+                p.retry_at[part] = self.clock + p.retry_delay[part];
+                p.retry_delay[part] = (p.retry_delay[part] * 2.0).min(MAX_RETRY);
                 in_flight += 1;
                 budget -= 1;
             }
@@ -433,7 +552,7 @@ impl Sync {
         out
     }
 
-    pub(crate) fn receive(&mut self, protocol: u8, id: u32, data: &[u8]) -> Vec<Vec<u8>> {
+    pub fn receive(&mut self, protocol: u8, id: u32, data: &[u8]) -> Vec<Vec<u8>> {
         let Some(a) = address(data, protocol) else {
             return Vec::new();
         };
@@ -479,6 +598,12 @@ impl Sync {
                 self.senders.get_mut(&a.from).unwrap().requested = self.clock;
             }
             PART_ACK | COMMIT | RETRY_ALL => {
+                let retained = self
+                    .senders
+                    .values()
+                    .filter_map(|tx| tx.pending.as_ref())
+                    .map(|p| p.blob.len())
+                    .sum::<usize>();
                 let Some(tx) = self.senders.get_mut(&a.from) else {
                     return Vec::new();
                 };
@@ -492,8 +617,25 @@ impl Sync {
                     return Vec::new();
                 }
                 if data[2] == RETRY_ALL && data.len() == HEADER {
+                    if p.reference {
+                        let Some(blob) =
+                            encode_image(&p.image, tx.baseline[p.index as usize].as_ref())
+                        else {
+                            return Vec::new();
+                        };
+                        if retained - p.blob.len() + blob.len() > MAX_RETAINED {
+                            return Vec::new();
+                        }
+                        let chunks = blob.len().div_ceil(CHUNK);
+                        p.blob = Arc::new(blob);
+                        p.acked = vec![false; chunks];
+                        p.retry_at = vec![f32::NEG_INFINITY; chunks];
+                        p.retry_delay = vec![RETRY; chunks];
+                        p.reference = false;
+                    }
                     p.acked.fill(false);
-                    p.sent.fill(f32::NEG_INFINITY);
+                    p.retry_at.fill(f32::NEG_INFINITY);
+                    p.retry_delay.fill(RETRY);
                 } else if data[2] == COMMIT && data.len() == HEADER {
                     tx.baseline[p.index as usize] = Some(p.image.clone());
                     tx.pending = None;
@@ -504,110 +646,133 @@ impl Sync {
                     }
                 }
             }
-            DATA => {
-                let reserved = self
-                    .receivers
-                    .values()
-                    .filter_map(|rx| rx.pending.as_ref())
-                    .map(|p| p.len)
-                    .sum::<usize>();
-                let cached = self
-                    .receivers
-                    .values()
-                    .flat_map(|rx| rx.images.values())
-                    .map(|i| i.rgba.len())
-                    .sum::<usize>();
-                let Some(rx) = self.receivers.get_mut(&a.from) else {
-                    return Vec::new();
-                };
-                if (rx.table, rx.cookie) != (a.table, a.cookie) || a.index as usize >= MAX_TEXTURES
-                {
-                    return Vec::new();
-                }
-                if data.len() < HEADER + 8 {
-                    return Vec::new();
-                }
-                let part =
-                    u16::from_le_bytes(data[HEADER..HEADER + 2].try_into().unwrap()) as usize;
-                let count =
-                    u16::from_le_bytes(data[HEADER + 2..HEADER + 4].try_into().unwrap()) as usize;
-                let len =
-                    u32::from_le_bytes(data[HEADER + 4..HEADER + 8].try_into().unwrap()) as usize;
-                if len == 0
-                    || len > MAX_BLOB
-                    || count != len.div_ceil(CHUNK)
-                    || part >= count
-                    || data.len() != HEADER + 8 + (len - part * CHUNK).min(CHUNK)
-                {
-                    return Vec::new();
-                }
-                if rx.epoch != Some(a.epoch) {
-                    if a.seq != 1 || rx.epoch.is_some_and(|epoch| a.epoch <= epoch) {
-                        return Vec::new();
-                    }
-                    rx.epoch = Some(a.epoch);
-                    rx.seq = 0;
-                    rx.images.clear();
-                    rx.pending = None;
-                }
-                if a.seq <= rx.seq && a.seq > 0 {
-                    return vec![packet(protocol, COMMIT, reply, &[])];
-                }
-                if Some(a.seq) != rx.seq.checked_add(1) {
-                    return Vec::new();
-                }
-                if rx.pending.is_none() && reserved + len > MAX_RETAINED {
-                    return Vec::new();
-                }
-                let pending = rx.pending.get_or_insert_with(|| Assembly {
-                    seq: a.seq,
-                    index: a.index,
-                    len,
-                    chunks: vec![None; count],
-                });
-                if (pending.seq, pending.index, pending.len) != (a.seq, a.index, len) {
-                    return Vec::new();
-                }
-                pending.chunks[part] = Some(data[HEADER + 8..].to_vec());
-                let mut replies = vec![packet(
-                    protocol,
-                    PART_ACK,
-                    reply,
-                    &(part as u16).to_le_bytes(),
-                )];
-                if pending.chunks.iter().all(Option::is_some) {
-                    let mut blob = Vec::with_capacity(len);
-                    for chunk in &pending.chunks {
-                        blob.extend(chunk.as_ref().unwrap());
-                    }
-                    let Some(image) = decode_image(&blob, rx.images.get(&a.index)) else {
-                        rx.pending = None;
-                        return vec![packet(protocol, RETRY_ALL, reply, &[])];
-                    };
-                    let previous_len = rx.images.get(&a.index).map_or(0, |i| i.rgba.len());
-                    if cached - previous_len + image.rgba.len() > MAX_RETAINED {
-                        return Vec::new();
-                    }
-                    rx.images.insert(a.index, image.clone());
-                    rx.seq = a.seq;
-                    rx.pending = None;
-                    self.incoming.insert(
-                        (a.from, a.index),
-                        Incoming {
-                            owner: a.from,
-                            table: a.table,
-                            cookie: a.cookie,
-                            index: a.index,
-                            image,
-                        },
-                    );
-                    replies.push(packet(protocol, COMMIT, reply, &[]));
-                }
-                return replies;
-            }
+            DATA => return self.receive_data(protocol, data, a, reply),
             _ => {}
         }
         Vec::new()
+    }
+
+    fn receive_data(
+        &mut self,
+        protocol: u8,
+        data: &[u8],
+        a: Address,
+        reply: Address,
+    ) -> Vec<Vec<u8>> {
+        let reserved = self
+            .receivers
+            .values()
+            .filter_map(|rx| rx.pending.as_ref())
+            .map(|p| p.len)
+            .sum::<usize>();
+        let cached = self
+            .receivers
+            .values()
+            .flat_map(|rx| rx.images.values())
+            .map(|i| i.rgba.len())
+            .sum::<usize>();
+        let Some(rx) = self.receivers.get_mut(&a.from) else {
+            return Vec::new();
+        };
+        if (rx.table, rx.cookie) != (a.table, a.cookie) || a.index as usize >= MAX_TEXTURES {
+            return Vec::new();
+        }
+        if data.len() < HEADER + 8 {
+            return Vec::new();
+        }
+        let part = u16::from_le_bytes(data[HEADER..HEADER + 2].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(data[HEADER + 2..HEADER + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(data[HEADER + 4..HEADER + 8].try_into().unwrap()) as usize;
+        if len == 0
+            || len > MAX_BLOB
+            || count != len.div_ceil(CHUNK)
+            || part >= count
+            || data.len() != HEADER + 8 + (len - part * CHUNK).min(CHUNK)
+        {
+            return Vec::new();
+        }
+        if rx.epoch != Some(a.epoch) {
+            if a.seq != 1 || rx.epoch.is_some_and(|epoch| a.epoch <= epoch) {
+                return Vec::new();
+            }
+            rx.epoch = Some(a.epoch);
+            rx.seq = 0;
+            rx.images.clear();
+            rx.pending = None;
+        }
+        if a.seq <= rx.seq && a.seq > 0 {
+            return vec![packet(protocol, COMMIT, reply, &[])];
+        }
+        if Some(a.seq) != rx.seq.checked_add(1) {
+            return Vec::new();
+        }
+        if rx.pending.is_none() && reserved + len > MAX_RETAINED {
+            return Vec::new();
+        }
+        let pending = rx.pending.get_or_insert_with(|| Assembly {
+            seq: a.seq,
+            index: a.index,
+            len,
+            chunks: vec![None; count],
+        });
+        if (pending.seq, pending.index, pending.len) != (a.seq, a.index, len) {
+            return Vec::new();
+        }
+        pending.chunks[part] = Some(data[HEADER + 8..].to_vec());
+        let mut replies = vec![packet(
+            protocol,
+            PART_ACK,
+            reply,
+            &(part as u16).to_le_bytes(),
+        )];
+        if pending.chunks.iter().all(Option::is_some) {
+            let mut blob = Vec::with_capacity(len);
+            for chunk in &pending.chunks {
+                blob.extend(chunk.as_ref().unwrap());
+            }
+            let Some(image) = decode_cached_image(&blob, rx.images.get(&a.index), &self.reusable)
+            else {
+                rx.pending = None;
+                // Variable/name packets can arrive after the content reference.
+                // Allow the background local lookup to catch up before requesting
+                // pixels, rather than uploading an already installed picture.
+                let mut kind = [0u8];
+                if flate2::read::ZlibDecoder::new(blob.as_slice())
+                    .read_exact(&mut kind)
+                    .is_ok()
+                    && kind[0] == 2
+                {
+                    let wait = rx.reference_wait.get_or_insert((a.seq, self.clock));
+                    if wait.0 != a.seq {
+                        *wait = (a.seq, self.clock);
+                    }
+                    if self.clock - wait.1 < 0.5 {
+                        return Vec::new();
+                    }
+                }
+                return vec![packet(protocol, RETRY_ALL, reply, &[])];
+            };
+            let previous_len = rx.images.get(&a.index).map_or(0, |i| i.rgba.len());
+            if cached - previous_len + image.rgba.len() > MAX_RETAINED {
+                return Vec::new();
+            }
+            rx.images.insert(a.index, image.clone());
+            rx.seq = a.seq;
+            rx.reference_wait = None;
+            rx.pending = None;
+            self.incoming.insert(
+                (a.from, a.index),
+                Incoming {
+                    owner: a.from,
+                    table: a.table,
+                    cookie: a.cookie,
+                    index: a.index,
+                    image,
+                },
+            );
+            replies.push(packet(protocol, COMMIT, reply, &[]));
+        }
+        return replies;
     }
 }
 
@@ -687,7 +852,7 @@ mod tests {
         flate2::read::ZlibDecoder::new(delta.as_slice())
             .read_to_end(&mut raw)
             .unwrap();
-        assert_eq!(raw[0], 0, "an update is never a full-image packet");
+        assert_eq!(raw[0], 0, "a sparse update remains a delta");
         assert_eq!(raw.len(), 10 + 2 * (8 + 4), "only two changed RGBA pixels");
         owner.set_local(77, vec![Some(changed.clone())]);
         exchange(&mut owner, &mut reader, 100, true);
@@ -704,9 +869,97 @@ mod tests {
     }
 
     #[test]
+    fn repeated_loss_backs_off_without_slowing_the_initial_send() {
+        let mut owner = Sync::default();
+        let mut reader = Sync::default();
+        owner.set_local(7, vec![Some(image(4, 4))]);
+        reader.subscribe(1, 7);
+        for request in reader.tick(5, 2, 0.05) {
+            owner.receive(5, 1, &request);
+        }
+        assert_eq!(owner.tick(5, 1, 0.05).len(), 1);
+        let mut sends = 1;
+        for _ in 0..80 {
+            for request in reader.tick(5, 2, 0.05) {
+                owner.receive(5, 1, &request);
+            }
+            sends += owner.tick(5, 1, 0.05).len();
+        }
+        assert!((4..=6).contains(&sends), "{sends} sends in four seconds");
+        exchange(&mut owner, &mut reader, 100, false);
+        assert_eq!(reader.take_incoming().len(), 1);
+    }
+
+    #[test]
+    fn adjacent_changes_share_a_run_and_preserve_unchanged_pixels() {
+        let original = image(64, 64);
+        let mut changed = original.clone();
+        let pixels = Arc::make_mut(&mut changed.rgba);
+        pixels[0] ^= 255;
+        pixels[8] ^= 255;
+        let blob = encode_image(&changed, Some(&original)).unwrap();
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(blob.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        assert_eq!(raw[0], 0);
+        assert_eq!(raw.len(), 10 + 8 + 12);
+        assert_eq!(decode_image(&blob, Some(&original)), Some(changed));
+    }
+
+    #[test]
+    fn dense_updates_can_use_a_smaller_full_image_without_a_protocol_change() {
+        let original = Image {
+            width: 128,
+            height: 64,
+            mipmaps: false,
+            rgba: Arc::new(vec![0; 128 * 64 * 4]),
+        };
+        let mut changed = original.clone();
+        for pixel in Arc::make_mut(&mut changed.rgba)
+            .chunks_exact_mut(4)
+            .step_by(3)
+        {
+            pixel.copy_from_slice(&[1, 2, 3, 4]);
+        }
+        let blob = encode_image(&changed, Some(&original)).unwrap();
+        let full = encode_image(&changed, None).unwrap();
+        assert!(blob.len() <= full.len());
+        assert_eq!(decode_image(&blob, Some(&original)), Some(changed));
+    }
+
+    #[test]
+    fn default_texture_pacing_shares_a_bounded_burst_between_subscribers() {
+        let original = image(128, 64);
+        let mut owner = Sync::default();
+        owner.set_local(7, vec![Some(original)]);
+        for id in 2..=5 {
+            let mut reader = Sync::default();
+            reader.subscribe(1, 7);
+            for request in reader.tick(5, id, 0.05) {
+                owner.receive(5, 1, &request);
+            }
+        }
+        let mut recipients = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let packets = owner.tick(5, 1, 0.05);
+            assert_eq!(packets.len(), DEFAULT_PACKET_BUDGET);
+            for packet in packets {
+                recipients.insert(address(&packet, 5).unwrap().to);
+            }
+        }
+        assert_eq!(recipients.len(), 4);
+        let first = &owner.senders[&2].pending.as_ref().unwrap().blob;
+        for id in 3..=5 {
+            let other = &owner.senders[&id].pending.as_ref().unwrap().blob;
+            assert!(Arc::ptr_eq(first, other));
+        }
+    }
+
+    #[test]
     fn fragments_are_atomic_and_a_lost_commit_ack_is_retried() {
         let original = image(64, 64);
-        let mut owner = Sync::default();
+        let mut owner = Sync::with_packet_budget(32);
         let mut reader = Sync::default();
         owner.set_local(7, vec![Some(original.clone())]);
         reader.subscribe(1, 7);

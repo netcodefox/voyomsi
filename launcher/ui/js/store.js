@@ -5,6 +5,7 @@ import { useEffect, useState } from '../vendor/preact-htm.js';
 export const S = {
   ready: false,
   page: 'drive',
+  driveBeforeJoin: null,
   boot: null,
   settings: null,
   config: null,
@@ -26,8 +27,12 @@ export const S = {
   profile: null,
   poll: { stamp: '', jobs: [], instances: [] },
   toasts: [],
+  changelog: false,
   errors: {},
   cache: {},
+  reading: {},
+  readError: {},
+  settling: [],
 };
 
 const subs = new Set();

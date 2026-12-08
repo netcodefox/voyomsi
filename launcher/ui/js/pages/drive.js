@@ -3,16 +3,16 @@
 
 import { html, useState, useEffect, useRef } from '../../vendor/preact-htm.js';
 import { S, useStore, toast } from '../store.js';
-import { t, hhmm, language } from '../i18n.js';
+import { t, hhmm, clockTime, language } from '../i18n.js';
 import { call, contentUrl } from '../api.js';
 import { Button, Dialog } from '../ui.js';
-import { choose, realTime, realDate, launcherLayout } from '../data.js';
-import { MultiplayerDutyNotice } from './multiplayer.js';
+import { tourId, choose, realTime, realDate, launcherLayout } from '../data.js';
+import { DriveMode } from './drive-mode.js';
 import { ClassicDrive } from './drive-classic.js';
 import { LayoutDrive } from './drive-layouts.js';
 
 /** HH:MM of seconds of the day (the timetables' unit). */
-export const hms = (s) => hhmm((s || 0) / 60);
+export const hms = (s) => clockTime((s || 0) / 60, S.settings?.time_format);
 
 /** An entry point's name, or its number when the map gives it none. */
 export const entryName = (e) => e.name?.trim() || `${t('Entry point')} ${e.index + 1}`;
@@ -71,7 +71,7 @@ export function findTours(line, now, q, showEnded, keep) {
   const endedCount = all.filter((x) => x.ended).length;
   const dep = (x) => x.tour.trips[x.at]?.departure ?? Infinity;
   const shown = all
-    .filter((x) => showEnded || !x.ended || (!q && x.tour.number === keep))
+    .filter((x) => showEnded || !x.ended || (!q && tourId(x.tour) === keep))
     .sort((a, b) => b.tour.runs - a.tour.runs || a.ended - b.ended || (q ? dep(a) - dep(b) : 0) || a.tour.number.localeCompare(b.tour.number, undefined, { numeric: true }));
   return { shown, endedCount };
 }
@@ -85,12 +85,12 @@ export function tourRoute(tour) {
 
 export function chooseLine(l) {
   const tr = findTours(l, S.choice.time * 60, '', false).shown[0]?.tour || l?.tours.find((x) => x.runs) || l?.tours[0];
-  choose({ line: l.name, tour: tr?.number ?? null, start_trip: null });
+  choose({ line: l.name, tour: tourId(tr) ?? null, start_trip: null });
 }
 
 export function chooseTour(x, trip) {
-  if (x.number === S.choice.tour && !trip) return;
-  const patch = { tour: x.number, start_trip: null };
+  if (tourId(x) === S.choice.tour && !trip) return;
+  const patch = { tour: tourId(x), start_trip: null };
   if (!x.runs && x.next_run && !realDate()) patch.date = x.next_run;
   choose(patch);
   if (trip) pickTrip(trip);
@@ -99,7 +99,7 @@ export function chooseTour(x, trip) {
 export function DrivePage() {
   useStore();
   const layout = launcherLayout();
-  return html`<${MultiplayerDutyNotice} />${layout === 'classic' ? html`<${ClassicDrive} />` : html`<${LayoutDrive} layout=${layout} />`}`;
+  return html`<${DriveMode} />${layout === 'classic' ? html`<${ClassicDrive} />` : html`<${LayoutDrive} layout=${layout} />`}`;
 }
 
 // the player's notes on maps and buses (#1791): read once, saved as they are typed
@@ -244,8 +244,13 @@ export function weatherFits(w, season) {
   return season !== 'summer' || w.temp >= 8;
 }
 
+const precipText = (p) => {
+  const m = /^(rain|snow) (\d+)%$/.exec(p || '');
+  return m ? (m[1] === 'rain' ? t('rain {n}%', { n: m[2] }) : t('snow {n}%', { n: m[2] })) : t(p || '');
+};
+
 /** What a weather file says about itself, short: "15 °C - rain 68% - 200 m". */
-export const weatherFacts = (w) => `${Math.round(w.temp)} °C - ${w.precip} - ${w.fog_m >= 20000 ? t('clear air') : `${Math.round(w.fog_m)} m`}`;
+export const weatherFacts = (w) => `${Math.round(w.temp)} °C - ${precipText(w.precip)} - ${w.fog_m >= 20000 ? t('clear air') : `${Math.round(w.fog_m)} m`}`;
 
 /** The icon a weather file deserves. */
 export function weatherIcon(w) {

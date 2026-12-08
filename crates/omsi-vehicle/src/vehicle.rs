@@ -41,7 +41,125 @@ pub struct Axle {
 
 impl Default for Axle {
     fn default() -> Self {
-        Self { long: 0.0, max_width: 2.0, min_width: 1.5, wheel_diameter: 1.0, spring: 0.0, max_force: 0.0, damper: 0.0, driven: false, inertia_inv: 0.0 }
+        Self {
+            long: 0.0,
+            max_width: 2.0,
+            min_width: 1.5,
+            wheel_diameter: 1.0,
+            spring: 0.0,
+            max_force: 0.0,
+            damper: 0.0,
+            driven: false,
+            inertia_inv: 0.0,
+        }
+    }
+}
+
+/// How an axle's strut works (an VoyOMSI extension; OMSI 2 knows one kind, the coil spring with
+/// a damper, which is what an axle without a `[suspension]` block gets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SuspensionKind {
+    /// A steel coil spring and a hydraulic damper (OMSI 2's strut).
+    #[default]
+    Coil,
+    /// Leaf springs: the spring stiffens as it is loaded and the leaves rub on each other, which
+    /// adds dry friction to the damping.
+    Leaf,
+    /// Air bellows with a levelling valve: the ride height is held whatever the load, the bellows
+    /// stiffen as they are compressed.
+    Air,
+    /// A coil spring that stiffens as it is compressed.
+    Progressive,
+}
+
+impl SuspensionKind {
+    pub fn from_name(s: &str) -> Option<SuspensionKind> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "coil" | "spring" | "steel" => SuspensionKind::Coil,
+            "leaf" | "leaf_spring" | "ressort" => SuspensionKind::Leaf,
+            "air" | "airbag" | "bellows" | "pneumatic" => SuspensionKind::Air,
+            "progressive" => SuspensionKind::Progressive,
+            _ => return None,
+        })
+    }
+}
+
+/// `[suspension]`: the strut of one axle (or of all, without `axle`).
+///
+/// ```text
+/// [suspension]
+/// axle 1               // index in the order of the [newachse] blocks; left out: every axle
+/// type leaf            // coil | leaf | air | progressive
+/// friction 2500        // N, dry friction of the leaves (leaf)
+/// progression 0.8      // how much stiffer at 10 cm of compression (leaf, progressive, air)
+/// level_time 4         // s, the levelling valve's time constant (air)
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Suspension {
+    pub axle: Option<usize>,
+    pub kind: SuspensionKind,
+    pub friction: f32,
+    pub progression: f32,
+    pub level_time: f32,
+}
+
+impl Suspension {
+    /// Reads the `key value` lines of the block.
+    pub fn parse(lines: &[&str]) -> Suspension {
+        let mut s = Suspension {
+            axle: None,
+            kind: SuspensionKind::Coil,
+            friction: 0.0,
+            progression: 0.0,
+            level_time: 4.0,
+        };
+        let mut explicit_progression = false;
+        for l in lines {
+            let l = l.split("//").next().unwrap_or("").trim();
+            let Some((k, v)) = l.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let (k, v) = (k.to_ascii_lowercase(), v.trim());
+            let num = || {
+                v.split_whitespace()
+                    .next()
+                    .and_then(|w| w.replace(',', ".").parse::<f32>().ok())
+            };
+            match k.as_str() {
+                "axle" => s.axle = v.parse().ok(),
+                "type" | "kind" => s.kind = SuspensionKind::from_name(v).unwrap_or_default(),
+                "friction" => s.friction = num().unwrap_or(0.0).max(0.0),
+                "progression" => {
+                    s.progression = num().unwrap_or(0.0).max(0.0);
+                    explicit_progression = true;
+                }
+                "level_time" => s.level_time = num().unwrap_or(4.0).clamp(0.2, 120.0),
+                _ => {}
+            }
+        }
+        // (typical values when the block gives none)
+        if !explicit_progression {
+            s.progression = match s.kind {
+                SuspensionKind::Leaf => 0.8,
+                SuspensionKind::Air => 0.35,
+                SuspensionKind::Progressive => 0.5,
+                SuspensionKind::Coil => 0.0,
+            };
+        }
+        if s.kind == SuspensionKind::Leaf && s.friction == 0.0 {
+            s.friction = 1500.0;
+        }
+        s
+    }
+
+    /// The strut of axle `index` among `list`: the last block that names it, else the last that
+    /// names none.
+    pub fn for_axle(list: &[Suspension], index: usize) -> Option<Suspension> {
+        list.iter()
+            .rev()
+            .find(|s| s.axle == Some(index))
+            .or_else(|| list.iter().rev().find(|s| s.axle.is_none()))
+            .copied()
     }
 }
 
@@ -111,6 +229,17 @@ pub struct Vehicle {
     pub mass: f32,
     pub moment_of_inertia: [f32; 3],
     pub bounding_box: Option<[f32; 6]>,
+    /// The road dirt of the enhanced picture (VoyOMSI, #1386; OMSI 2 skips the keywords):
+    /// `[procedural_dirt_off]` - this vehicle gathers none and keeps its own dirt textures
+    /// whatever the setting; `[procedural_dirt_rate] <factor>` - how fast it gathers it
+    /// (1 as any vehicle, 0 never); `[procedural_dirt_box]` - the box the dirt is laid out on,
+    /// as `[boundingbox]` (sizes, then the middle), where that one does not fit the body.
+    pub procedural_dirt_off: bool,
+    pub procedural_dirt_rate: Option<f32>,
+    pub procedural_dirt_box: Option<[f32; 6]>,
+    /// The `[damage_*]` keywords of the realistic damage (VoyOMSI; OMSI 2 skips them), see
+    /// `damage_spec`.
+    pub damage: crate::damage_spec::DamageSpec,
     /// `[cog]`: centre of gravity (x right, y forward, z up) of the physics object.
     pub cog: Option<[f32; 3]>,
     /// `[schwerpunkt]`: height of the centre of gravity.
@@ -120,6 +249,18 @@ pub struct Vehicle {
     pub inv_min_turn_radius: f32,
     pub ai_delta_height: f32,
     pub axles: Vec<Axle>,
+    /// `[suspension]` blocks (VoyOMSI): the kind of strut per axle.
+    pub suspensions: Vec<Suspension>,
+    /// `[rail_traction]`, `[rail_brake]` and `[rail_coupler]` (VoyOMSI): the traction curve, the
+    /// brake system and the couplers of a rail vehicle (see `rail_spec`).
+    pub rail_traction: Option<crate::rail_spec::RailTraction>,
+    pub rail_brake: Option<crate::rail_spec::RailBrake>,
+    pub rail_coupler: Option<crate::rail_spec::RailCoupler>,
+    /// `[rail_power]`: where the vehicle gets its current (`Auto`: from its shape).
+    pub rail_power: crate::rail_spec::PowerKind,
+    /// `[vehicle_script]` (VoyOMSI): Lua (`.lua`) or compiled (`.oop`) scripts that belong to the
+    /// vehicle and run while it is the player's, with the plugin API (see `omsi_plugin`).
+    pub script_files: Vec<PathBuf>,
     pub attachments: Vec<Attachment>,
     pub coupling_front: Option<Coupling>,
     pub coupling_back: Option<Coupling>,
@@ -131,6 +272,22 @@ pub struct Vehicle {
     pub control_cable_back: Vec<ControlCable>,
     pub rowdy_factor: Option<(f32, f32)>,
     pub boogies: Option<f32>,
+    /// `[rail_class]` (an VoyOMSI extension): `tram`, `metro` or `train`, when the file's
+    /// shape does not tell.
+    pub rail_class: Option<String>,
+    /// The modes the file declares with `[bus_transport]`, `[tram_transport]`,
+    /// `[railway_transport]`, `[metro_transport]` and `[trolleybus_transport]` (VoyOMSI
+    /// keywords); empty when it declares none (`omsi_sim::transport::modes_of` then works
+    /// the mode out from the file's shape).
+    pub transport: omsi_cfg::transport::ModeSet,
+    /// `[pantograph_var]` / `[pantograph_trigger]` (VoyOMSI keywords): the script variable that
+    /// says the pantograph is raised (1) or down (0), and the mouse-event trigger that toggles it.
+    /// Without them a rail vehicle's pantograph is found by its mesh (see the game's
+    /// `detect_pantograph`).
+    pub pantograph_var: Option<String>,
+    pub pantograph_trigger: Option<String>,
+    /// The game found `pantograph_var` from the model; the file did not declare it.
+    pub pantograph_detected: bool,
     pub sinus: Option<[f32; 4]>,
     pub rail_body_osc: Option<[f32; 7]>,
     pub contact_shoes: Vec<[f32; 6]>,
@@ -144,7 +301,11 @@ pub struct Vehicle {
 
 fn read_list(r: &mut omsi_cfg::CfgReader, base: &Path) -> Vec<PathBuf> {
     let n = r.count();
-    (0..n).map(|_| r.str().to_string()).filter(|s| !s.trim().is_empty()).map(|s| omsi_cfg::resolve_path(base, &s)).collect()
+    (0..n)
+        .map(|_| r.str().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| omsi_cfg::resolve_path(base, &s))
+        .collect()
 }
 
 fn read_camera(r: &mut omsi_cfg::CfgReader, extra: bool) -> Camera {
@@ -154,7 +315,15 @@ fn read_camera(r: &mut omsi_cfg::CfgReader, extra: bool) -> Camera {
     let yaw = r.f32();
     let pitch = r.f32();
     let extra = if extra { Some(r.f32()) } else { None };
-    Camera { pos, dist, fov, yaw, pitch, extra, fixed: false }
+    Camera {
+        pos,
+        dist,
+        fov,
+        yaw,
+        pitch,
+        extra,
+        fixed: false,
+    }
 }
 
 pub fn parse_attachment(r: &mut omsi_cfg::CfgReader) -> Attachment {
@@ -183,7 +352,11 @@ fn parse_axle(r: &mut omsi_cfg::CfgReader) -> Axle {
     // per line: long, max width, min width, wheel diameter, spring, max force, damper,
     // driven, inertia. Read that way, the Golf's wheels are 0.503 m, not the default 1 m
     // that made every AI car's wheels turn at half their speed.
-    let first = r.lines().get(r.pos()).map(|l| l.trim().to_string()).unwrap_or_default();
+    let first = r
+        .lines()
+        .get(r.pos())
+        .map(|l| l.trim().to_string())
+        .unwrap_or_default();
     if r.keyword(&first).is_none() && first.parse::<f32>().is_ok() {
         let mut vals = Vec::new();
         while vals.len() < 9 && !r.at_end() {
@@ -196,7 +369,15 @@ fn parse_axle(r: &mut omsi_cfg::CfgReader) -> Axle {
                 }
             }
         }
-        let slots: [&mut f32; 7] = [&mut a.long, &mut a.max_width, &mut a.min_width, &mut a.wheel_diameter, &mut a.spring, &mut a.max_force, &mut a.damper];
+        let slots: [&mut f32; 7] = [
+            &mut a.long,
+            &mut a.max_width,
+            &mut a.min_width,
+            &mut a.wheel_diameter,
+            &mut a.spring,
+            &mut a.max_force,
+            &mut a.damper,
+        ];
         for (slot, v) in slots.into_iter().zip(vals.iter()) {
             *slot = *v;
         }
@@ -222,7 +403,10 @@ fn parse_axle(r: &mut omsi_cfg::CfgReader) -> Axle {
             "achse_daempfer" => a.damper = r.f32(),
             "achse_antrieb" => {
                 let w = r.word();
-                a.driven = w.parse::<f32>().map(|x| x != 0.0).unwrap_or(w.eq_ignore_ascii_case("true"));
+                a.driven = w
+                    .parse::<f32>()
+                    .map(|x| x != 0.0)
+                    .unwrap_or(w.eq_ignore_ascii_case("true"));
             }
             "achse_inertia_inv" => a.inertia_inv = r.f32(),
             _ => {
@@ -257,13 +441,22 @@ impl Vehicle {
 
     /// The file of the vehicle coupled behind this one (`[couple_back]`), wherever it lives.
     pub fn couple_back_path(&self) -> Option<PathBuf> {
-        self.couple_back.as_ref().map(|(f, _)| omsi_cfg::resolve_path(self.dir(), f))
+        self.couple_back
+            .as_ref()
+            .map(|(f, _)| omsi_cfg::resolve_path(self.dir(), f))
     }
 
     /// A part that is only ever coupled behind another vehicle: the rear section of an
     /// articulated bus (it has a front coupling and no name of its own).
     pub fn is_rear_section(&self) -> bool {
         self.coupling_front.is_some() && !self.has_friendly_name
+    }
+
+    /// The vehicle's mass in kg: `[mass]` is tonnes, whatever its size (Omsi.exe reads it as
+    /// it stands, 0x7b4214, and works with it times 1000 throughout its physics, 0x7e2574 -
+    /// the BR 132's 122 is a locomotive of 122 t).
+    pub fn mass_kg(&self) -> f32 {
+        self.mass * 1000.0
     }
 
     /// A rail vehicle: a car of a `.zug` runs on rails, which Omsi.exe stands end to end by
@@ -281,9 +474,75 @@ impl Vehicle {
             || self.rail_body_osc.is_some()
     }
 
+    /// The kind of rail vehicle this is, `None` for a road vehicle: a `[rail_class]` the file
+    /// gives outright; else a `[contact_shoe]` (a third rail) is a metro; a car over 45 t, or a
+    /// locomotive (four driven axles over 60 t), a railway train; the rest, light cars on
+    /// bogies however long, trams. (A modern tram of 40 m is lighter than a 20 m coach.)
+    pub fn rail_mode(&self) -> Option<omsi_cfg::transport::TransportMode> {
+        use omsi_cfg::transport::TransportMode;
+        if !self.is_rail() {
+            return None;
+        }
+        if let Some(m) = self
+            .rail_class
+            .as_deref()
+            .and_then(TransportMode::from_name)
+            .filter(|m| m.is_rail())
+        {
+            return Some(m);
+        }
+        // (a car with a pantograph takes its current from the wire: the NF6D's shoe is no
+        // third-rail collector)
+        if !self.contact_shoes.is_empty() && self.pantograph_var.is_none() {
+            return Some(TransportMode::Metro);
+        }
+        let heavy = self.mass_kg() > 45_000.0;
+        let loco = self.axles.iter().filter(|a| a.driven).count() >= 4 && self.mass_kg() > 60_000.0;
+        Some(if heavy || loco {
+            TransportMode::Railway
+        } else {
+            TransportMode::Tram
+        })
+    }
+
+    /// The modes of the vehicle and whether its file declared them (`[bus_transport]` and
+    /// the like). A file that names none is judged by its shape, so every OMSI 2 vehicle keeps
+    /// working: a rail vehicle by [`Vehicle::rail_mode`], a vehicle with `[trolley_pole]` gear a
+    /// bus and a trolleybus (it also runs where only buses are expected, as it always did),
+    /// anything else a bus.
+    pub fn transport_modes(&self) -> (omsi_cfg::transport::ModeSet, bool) {
+        use omsi_cfg::transport::{ModeSet, TransportMode};
+        if !self.transport.is_empty() {
+            return (self.transport, true);
+        }
+        let inferred = match self.rail_mode() {
+            Some(m) => ModeSet::of(m),
+            None if !self.trolley.poles.is_empty() => {
+                [TransportMode::Bus, TransportMode::Trolleybus]
+                    .into_iter()
+                    .collect()
+            }
+            None => ModeSet::of(TransportMode::Bus),
+        };
+        (inferred, false)
+    }
+
     pub fn parse(file: &CfgFile) -> Vehicle {
-        let is_ovh = file.path.extension().map(|e| e.eq_ignore_ascii_case("ovh")).unwrap_or(false);
-        let mut v = Vehicle { path: file.path.clone(), kind: if is_ovh { VehicleKind::Other(0) } else { VehicleKind::Bus }, mass: 1000.0, ..Default::default() };
+        let is_ovh = file
+            .path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("ovh"))
+            .unwrap_or(false);
+        let mut v = Vehicle {
+            path: file.path.clone(),
+            kind: if is_ovh {
+                VehicleKind::Other(0)
+            } else {
+                VehicleKind::Bus
+            },
+            mass: 1.0,
+            ..Default::default()
+        };
         let base = file.dir().to_path_buf();
         let mut r = file.reader().disabled_blocks();
         while let Some(k) = r.next_keyword() {
@@ -295,7 +554,9 @@ impl Vehicle {
                     v.type_name = r.str().to_string();
                     v.default_paint = r.str().to_string();
                 }
-                "friendlyname_inv" => v.friendly_name_inv = (0..3).map(|_| r.str().to_string()).collect(),
+                "friendlyname_inv" => {
+                    v.friendly_name_inv = (0..3).map(|_| r.str().to_string()).collect()
+                }
                 "description" => v.description = r.until("[end]").join("\n"),
                 "ai_veh_type" => v.ai_veh_type = r.i32(),
                 "number" => v.number_file = Some(r.str().to_string()),
@@ -343,11 +604,22 @@ impl Vehicle {
                 "add_camera_pax" => v.cameras_pax.push(read_camera(&mut r, false)),
                 "add_camera_reflexion" => v.cameras_reflexion.push(read_camera(&mut r, false)),
                 "add_camera_reflexion_2" => v.cameras_reflexion.push(read_camera(&mut r, true)),
-                "add_camera_reflexion_static" => v.cameras_reflexion.push(Camera { fixed: true, ..read_camera(&mut r, false) }),
+                "add_camera_reflexion_static" => v.cameras_reflexion.push(Camera {
+                    fixed: true,
+                    ..read_camera(&mut r, false)
+                }),
                 "view_schedule" => v.view_schedule = Some(v.cameras_driver.len().saturating_sub(1)),
-                "view_ticketselling" => v.view_ticketselling = Some(v.cameras_driver.len().saturating_sub(1)),
+                "view_ticketselling" => {
+                    v.view_ticketselling = Some(v.cameras_driver.len().saturating_sub(1))
+                }
                 "set_camera_std" => v.camera_std = r.usize(),
                 "set_camera_outside_center" => v.camera_outside_center = r.f32s::<3>(),
+                "rail_class" => v.rail_class = Some(r.str().to_string()),
+                k2 if omsi_cfg::transport::TransportMode::from_keyword(k2).is_some() => {
+                    v.transport.declare_keyword(k2);
+                }
+                "pantograph_var" => v.pantograph_var = Some(r.str().to_string()),
+                "pantograph_trigger" => v.pantograph_trigger = Some(r.str().to_string()),
                 "mass" => v.mass = r.f32(),
                 "momentofintertia" => v.moment_of_inertia = r.f32s::<3>(),
                 "boundingbox" => {
@@ -358,6 +630,25 @@ impl Vehicle {
                         *x = x.abs();
                     }
                     v.bounding_box = Some(bb);
+                }
+                k2 if k2.starts_with("damage_") => {
+                    v.damage.read(k2, &mut r);
+                }
+                "procedural_dirt_off" => v.procedural_dirt_off = true,
+                "procedural_dirt_rate" => {
+                    let x = r.f32();
+                    v.procedural_dirt_rate = Some(if x.is_finite() {
+                        x.clamp(0.0, 20.0)
+                    } else {
+                        1.0
+                    });
+                }
+                "procedural_dirt_box" => {
+                    let mut bb = r.f32s::<6>();
+                    for x in &mut bb[..3] {
+                        *x = x.abs();
+                    }
+                    v.procedural_dirt_box = Some(bb);
                 }
                 "cog" => v.cog = Some(r.f32s::<3>()),
                 "schwerpunkt" => v.cog_height = r.f32(),
@@ -389,8 +680,12 @@ impl Vehicle {
                 }
                 "couple_front_open_for_sound" => v.couple_front_open_for_sound = true,
                 "coupling_front_character" => v.coupling_front_character = Some(r.f32s::<4>()),
-                "control_cable_front" => v.control_cable_front.push(ControlCable { lines: (0..5).map(|_| r.str().to_string()).collect() }),
-                "control_cable_back" => v.control_cable_back.push(ControlCable { lines: (0..5).map(|_| r.str().to_string()).collect() }),
+                "control_cable_front" => v.control_cable_front.push(ControlCable {
+                    lines: (0..5).map(|_| r.str().to_string()).collect(),
+                }),
+                "control_cable_back" => v.control_cable_back.push(ControlCable {
+                    lines: (0..5).map(|_| r.str().to_string()).collect(),
+                }),
                 "rowdy_factor" => {
                     let a = r.f32();
                     let b = r.f32();
@@ -402,6 +697,27 @@ impl Vehicle {
                 "contact_shoe" => v.contact_shoes.push(r.f32s::<6>()),
                 "ai_brakeperformance" => v.ai_brake_performance = Some(r.f32s::<5>()),
                 "fixed" => v.fixed = true,
+                "rail_power" => v.rail_power = crate::rail_spec::PowerKind::from_name(r.str()),
+                "rail_traction" => {
+                    v.rail_traction =
+                        Some(crate::rail_spec::RailTraction::parse(&r.rest_of_block()))
+                }
+                "rail_brake" => {
+                    v.rail_brake = Some(crate::rail_spec::RailBrake::parse(&r.rest_of_block()))
+                }
+                "rail_coupler" => {
+                    v.rail_coupler = Some(crate::rail_spec::RailCoupler::parse(&r.rest_of_block()))
+                }
+                "suspension" => {
+                    let lines = r.rest_of_block();
+                    v.suspensions.push(Suspension::parse(&lines));
+                }
+                "vehicle_script" => {
+                    let rel = r.str().trim().to_string();
+                    if !rel.is_empty() {
+                        v.script_files.push(omsi_cfg::resolve_path(&base, &rel));
+                    }
+                }
                 k2 if omsi_trolley::TrolleyDef::keywords().contains(&k2) => {
                     let lines = r.rest_of_block();
                     v.trolley.take_block(k2, &lines);
@@ -416,8 +732,12 @@ impl Vehicle {
 /// Content paths name files case-insensitively (a mod writes `[couple_back]` however it
 /// likes, and a case-insensitive file system hands the spelling back unchanged).
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    let (x, y) = (a.canonicalize().unwrap_or_else(|_| a.to_path_buf()), b.canonicalize().unwrap_or_else(|_| b.to_path_buf()));
-    x.to_string_lossy().eq_ignore_ascii_case(&y.to_string_lossy())
+    let (x, y) = (
+        a.canonicalize().unwrap_or_else(|_| a.to_path_buf()),
+        b.canonicalize().unwrap_or_else(|_| b.to_path_buf()),
+    );
+    x.to_string_lossy()
+        .eq_ignore_ascii_case(&y.to_string_lossy())
 }
 
 /// The next vehicle of a consist from one with definition `def` (turned round: `rev`),
@@ -430,9 +750,14 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 /// S car and its K car turned round, whose `[couple_back]` names the S car - went on S, K,
 /// S, K, S, none of them turned.)
 pub fn next_coupled(def: &Vehicle, rev: bool, toward_back: bool) -> Option<(PathBuf, bool)> {
-    let (file, flag) = if toward_back != rev { def.couple_back.as_ref() } else { def.couple_front.as_ref() }?;
+    let (file, flag) = if toward_back != rev {
+        def.couple_back.as_ref()
+    } else {
+        def.couple_front.as_ref()
+    }?;
     let path = omsi_cfg::resolve_path(def.dir(), file);
-    let same = path.file_name().map(|f| f.to_ascii_lowercase()) == def.path.file_name().map(|f| f.to_ascii_lowercase());
+    let same = path.file_name().map(|f| f.to_ascii_lowercase())
+        == def.path.file_name().map(|f| f.to_ascii_lowercase());
     if !flag && same {
         return None;
     }
@@ -460,11 +785,26 @@ pub fn chain_has_part(seen: &[PathBuf], path: &Path) -> bool {
 pub fn offered_vehicles(files: &[PathBuf]) -> Vec<(PathBuf, Vehicle)> {
     let loaded: Vec<(PathBuf, Vehicle)> = files
         .iter()
-        .filter(|f| f.extension().map(|e| e.eq_ignore_ascii_case("bus") || e.eq_ignore_ascii_case("ovh")).unwrap_or(false))
+        .filter(|f| {
+            f.extension()
+                .map(|e| e.eq_ignore_ascii_case("bus") || e.eq_ignore_ascii_case("ovh"))
+                .unwrap_or(false)
+        })
         .filter_map(|f| Vehicle::load(f).ok().map(|v| (f.clone(), v)))
         .collect();
-    let coupled: Vec<PathBuf> = loaded.iter().filter_map(|(_, v)| v.couple_back_path()).collect();
-    loaded.into_iter().filter(|(f, v)| v.is_selectable() && !(!v.is_rail() && v.coupling_front.is_some() && coupled.iter().any(|c| same_file(c, f)))).collect()
+    let coupled: Vec<PathBuf> = loaded
+        .iter()
+        .filter_map(|(_, v)| v.couple_back_path())
+        .collect();
+    loaded
+        .into_iter()
+        .filter(|(f, v)| {
+            v.is_selectable()
+                && !(!v.is_rail()
+                    && v.coupling_front.is_some()
+                    && coupled.iter().any(|c| same_file(c, f)))
+        })
+        .collect()
 }
 
 /// The vehicles that couple `rear` behind them (`[couple_back]`), looked for in its folder
@@ -473,7 +813,9 @@ pub fn offered_vehicles(files: &[PathBuf]) -> Vec<(PathBuf, Vehicle)> {
 /// followed to its selectable front.
 pub fn front_sections_of(rear: &Path) -> Vec<PathBuf> {
     fn direct(rear: &Path) -> Vec<(PathBuf, Vehicle)> {
-        let Some(dir) = rear.parent() else { return Vec::new() };
+        let Some(dir) = rear.parent() else {
+            return Vec::new();
+        };
         // the folder under every content root (archives read in place too)
         let mut dirs = vec![dir.to_path_buf()];
         for d in omsi_cfg::mirrored_dirs(dir) {
@@ -483,14 +825,24 @@ pub fn front_sections_of(rear: &Path) -> Vec<PathBuf> {
         }
         let mut out = Vec::new();
         for d in dirs {
-            let mut files: Vec<PathBuf> = omsi_cfg::vfs::read_dir_paths(&d).into_iter().filter(|p| p.extension().map(|e| e.eq_ignore_ascii_case("bus") || e.eq_ignore_ascii_case("ovh")).unwrap_or(false)).collect();
+            let mut files: Vec<PathBuf> = omsi_cfg::vfs::read_dir_paths(&d)
+                .into_iter()
+                .filter(|p| {
+                    p.extension()
+                        .map(|e| e.eq_ignore_ascii_case("bus") || e.eq_ignore_ascii_case("ovh"))
+                        .unwrap_or(false)
+                })
+                .collect();
             files.sort();
             for f in files {
                 if same_file(&f, rear) {
                     continue;
                 }
                 let Ok(v) = Vehicle::load(&f) else { continue };
-                if v.couple_back_path().map(|p| same_file(&p, rear)).unwrap_or(false) {
+                if v.couple_back_path()
+                    .map(|p| same_file(&p, rear))
+                    .unwrap_or(false)
+                {
                     out.push((f, v));
                 }
             }
@@ -547,7 +899,12 @@ pub struct NumberList {
 impl NumberList {
     pub fn load(path: &Path) -> Result<NumberList, omsi_cfg::CfgError> {
         let f = CfgFile::read(path)?;
-        let numbers = f.lines.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let numbers = f
+            .lines
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         Ok(NumberList { numbers })
     }
 }
@@ -557,11 +914,22 @@ impl Vehicle {
     /// gives each - line by line beside it, empty lines counted (0x614f90) - and no plate
     /// where that file has none.
     pub fn numbers_with_plates(&self) -> std::sync::Arc<[(String, String)]> {
-        let Some(list) = self.number_file.as_ref() else { return std::sync::Arc::new([]) };
+        let Some(list) = self.number_file.as_ref() else {
+            return std::sync::Arc::new([]);
+        };
         // (read once per bus: the AI asks it for every bus it puts on the road; shared, so a
         // look-up copies no list - one plate asked for copied all of them)
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<[(String, String)]>>>> = std::sync::OnceLock::new();
-        if let Some(v) = CACHE.get_or_init(Default::default).lock().ok().and_then(|c| c.get(&self.path).cloned()) {
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<
+                std::collections::HashMap<std::path::PathBuf, std::sync::Arc<[(String, String)]>>,
+            >,
+        > = std::sync::OnceLock::new();
+        if let Some(v) = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&self.path).cloned())
+        {
             return v;
         }
         let out: std::sync::Arc<[(String, String)]> = self.read_numbers_with_plates(list).into();
@@ -572,7 +940,9 @@ impl Vehicle {
     }
 
     fn read_numbers_with_plates(&self, list: &str) -> Vec<(String, String)> {
-        let Ok(numbers) = CfgFile::read(&omsi_cfg::resolve_path(self.dir(), list)) else { return Vec::new() };
+        let Ok(numbers) = CfgFile::read(&omsi_cfg::resolve_path(self.dir(), list)) else {
+            return Vec::new();
+        };
         let plates = self
             .registration_list
             .as_ref()
@@ -583,7 +953,11 @@ impl Vehicle {
             .enumerate()
             .filter(|(_, n)| !n.trim().is_empty())
             .map(|(i, n)| {
-                let plate = plates.as_ref().and_then(|p| p.lines.get(i)).map(|p| p.trim_end().to_string()).unwrap_or_default();
+                let plate = plates
+                    .as_ref()
+                    .and_then(|p| p.lines.get(i))
+                    .map(|p| p.trim_end().to_string())
+                    .unwrap_or_default();
                 (n.trim().to_string(), plate)
             })
             .collect()
@@ -610,7 +984,11 @@ impl Vehicle {
 
     fn plate_from(&self, number: &str, list: bool) -> String {
         if list {
-            if let Some((_, p)) = self.numbers_with_plates().iter().find(|(n, p)| n == number.trim() && !p.is_empty()) {
+            if let Some((_, p)) = self
+                .numbers_with_plates()
+                .iter()
+                .find(|(n, p)| n == number.trim() && !p.is_empty())
+            {
                 return p.clone();
             }
         }
@@ -624,13 +1002,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn suspension_blocks_pick_the_strut_of_each_axle() {
+        let v = Vehicle::parse(&CfgFile::from_str(
+            "x.bus",
+            "[mass]\n10\n[suspension]\ntype air\nlevel_time 6\n[suspension]\naxle 1\ntype leaf // rear\nfriction 3000\n[boundingbox]\n2.5\n11\n3.7\n0\n0\n2\n",
+        ));
+        assert_eq!(v.suspensions.len(), 2);
+        assert!(
+            v.bounding_box.is_some(),
+            "the block does not swallow its neighbour"
+        );
+        let front = Suspension::for_axle(&v.suspensions, 0).unwrap();
+        let rear = Suspension::for_axle(&v.suspensions, 1).unwrap();
+        assert_eq!((front.kind, front.level_time), (SuspensionKind::Air, 6.0));
+        assert_eq!((rear.kind, rear.friction), (SuspensionKind::Leaf, 3000.0));
+        assert!(Suspension::for_axle(&[], 0).is_none());
+    }
+
+    #[test]
+    fn a_vehicle_declares_its_transport_modes() {
+        let v = Vehicle::parse(&CfgFile::from_str(
+            "x.bus",
+            "[mass]\n10\n[Tram_Transport]\n[boogies]\n1\n",
+        ));
+        assert_eq!(v.transport.describe(), "tram");
+        assert!(v.unknown_keywords.is_empty());
+        assert!(
+            Vehicle::parse(&CfgFile::from_str("x.bus", "[mass]\n10\n"))
+                .transport
+                .is_empty()
+        );
+    }
+
+    /// `[mass]` is tonnes however large (Omsi.exe works with it times 1000): a locomotive of
+    /// 122 t is not 122 kg.
+    #[test]
+    fn mass_is_tonnes_however_large() {
+        let mass = |text: &str| Vehicle::parse(&CfgFile::from_str("x.ovh", text)).mass_kg();
+        assert_eq!(mass("[mass]\n10.9\n"), 10_900.0);
+        assert_eq!(mass("[mass]\n122\n"), 122_000.0);
+        // a file without `[mass]`: 1 t, as before
+        assert_eq!(mass("[friendlyname]\nx\n"), 1000.0);
+    }
+
+    #[test]
+    fn vehicle_scripts_are_listed_beside_the_file() {
+        let v = Vehicle::parse(&CfgFile::from_str(
+            "Vehicles/Bus/x.bus",
+            "[mass]\n10\n[vehicle_script]\nscripts/main.lua\n[vehicle_script]\nextra.oop\n",
+        ));
+        assert_eq!(v.script_files.len(), 2);
+        assert!(
+            v.script_files[0].ends_with("scripts/main.lua")
+                && v.script_files[1].ends_with("extra.oop")
+        );
+    }
+
+    #[test]
     fn axles_with_and_without_keywords() {
         let keyed = "[newachse]\nachse_long\n2.943\nachse_raddurchmesser\n1.023\n1.05\nachse_feder\n240\nachse_antrieb\n0\n[newachse]\n-2.577\n2.4\n1.4\n1.023\n280\n116\n20\n1\n0.015\n\n[mass]\n10.9\n[cog]\n0\n0.2\n0.8\n";
         let v = Vehicle::parse(&CfgFile::from_str("x.bus", keyed));
         assert_eq!(v.axles.len(), 2);
-        assert_eq!((v.axles[0].long, v.axles[0].wheel_diameter, v.axles[0].spring, v.axles[0].driven), (2.943, 1.023, 240.0, false));
+        assert_eq!(
+            (
+                v.axles[0].long,
+                v.axles[0].wheel_diameter,
+                v.axles[0].spring,
+                v.axles[0].driven
+            ),
+            (2.943, 1.023, 240.0, false)
+        );
         let b = &v.axles[1];
-        assert_eq!((b.long, b.max_width, b.min_width, b.wheel_diameter, b.spring, b.max_force, b.damper, b.driven, b.inertia_inv), (-2.577, 2.4, 1.4, 1.023, 280.0, 116.0, 20.0, true, 0.015));
+        assert_eq!(
+            (
+                b.long,
+                b.max_width,
+                b.min_width,
+                b.wheel_diameter,
+                b.spring,
+                b.max_force,
+                b.damper,
+                b.driven,
+                b.inertia_inv
+            ),
+            (-2.577, 2.4, 1.4, 1.023, 280.0, 116.0, 20.0, true, 0.015)
+        );
         assert_eq!(v.mass, 10.9);
         assert_eq!(v.cog, Some([0.0, 0.2, 0.8]));
     }
@@ -644,11 +1100,17 @@ mod tests {
         assert_eq!(v.trolley.poles.len(), 2);
         assert_eq!(v.trolley.poles[0].side, -1);
         assert!(v.trolley.poles[0].motor && !v.trolley.poles[1].motor);
-        assert!(matches!(&v.trolley.drive, Some(omsi_trolley::DriveKind::Async(a)) if a.max_force == 28000.0));
+        assert!(
+            matches!(&v.trolley.drive, Some(omsi_trolley::DriveKind::Async(a)) if a.max_force == 28000.0)
+        );
         assert_eq!(v.trolley.battery.as_ref().map(|b| b.kwh), Some(3.0));
         assert_eq!(v.bounding_box.map(|b| b[1]), Some(11.0));
         // an ordinary vehicle has none of it
-        assert!(Vehicle::parse(&CfgFile::from_str("y.bus", "[mass]\n11\n")).trolley.is_empty());
+        assert!(
+            Vehicle::parse(&CfgFile::from_str("y.bus", "[mass]\n11\n"))
+                .trolley
+                .is_empty()
+        );
     }
 
     /// `[add_camera_reflexion_static]` is one more reflection camera, numbered with the
@@ -659,22 +1121,51 @@ mod tests {
         let v = Vehicle::parse(&CfgFile::from_str("x.bus", text));
         let c = &v.cameras_reflexion;
         assert_eq!(c.len(), 3);
-        assert_eq!(c.iter().map(|c| c.fixed).collect::<Vec<_>>(), [false, true, false]);
-        assert_eq!((c[1].pos, c[1].fov, c[1].yaw, c[1].pitch, c[1].extra), ([0.9, -1.0, 2.6], 70.0, 90.0, -40.0, None));
+        assert_eq!(
+            c.iter().map(|c| c.fixed).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert_eq!(
+            (c[1].pos, c[1].fov, c[1].yaw, c[1].pitch, c[1].extra),
+            ([0.9, -1.0, 2.6], 70.0, 90.0, -40.0, None)
+        );
         assert_eq!(c[2].extra, Some(0.2));
     }
 
     #[test]
     fn a_bounding_box_given_negative_is_its_size() {
-        let v = Vehicle::parse(&CfgFile::from_str("x.bus", "[boundingbox]\n-2.62\n12.2\n-3.4\n0\n-0.3\n1.7\n"));
+        let v = Vehicle::parse(&CfgFile::from_str(
+            "x.bus",
+            "[boundingbox]\n-2.62\n12.2\n-3.4\n0\n-0.3\n1.7\n",
+        ));
         assert_eq!(v.bounding_box, Some([2.62, 12.2, 3.4, 0.0, -0.3, 1.7]));
+    }
+
+    /// The road dirt's keywords (VoyOMSI): off, its rate and its own box; none of them,
+    /// the vehicle as any other.
+    #[test]
+    fn procedural_dirt_keywords() {
+        let v = Vehicle::parse(&CfgFile::from_str(
+            "x.bus",
+            "[procedural_dirt_off]\n\n[procedural_dirt_rate]\n0,5\n\n[procedural_dirt_box]\n2.5\n-12\n3\n0\n0\n1.6\n",
+        ));
+        assert!(v.procedural_dirt_off);
+        assert_eq!(v.procedural_dirt_rate, Some(0.5));
+        assert_eq!(v.procedural_dirt_box, Some([2.5, 12.0, 3.0, 0.0, 0.0, 1.6]));
+        let plain = Vehicle::parse(&CfgFile::from_str("x.bus", "[mass]\n10\n"));
+        assert!(!plain.procedural_dirt_off);
+        assert_eq!(plain.procedural_dirt_rate, None);
+        assert_eq!(plain.procedural_dirt_box, None);
     }
 
     #[test]
     fn a_share_of_the_drive_is_a_driven_axle() {
         let text = "[newachse]\nachse_long\n-2.9\nachse_antrieb\n0.2\n[newachse]\nachse_long\n2.9\nachse_antrieb\n0\n";
         let v = Vehicle::parse(&CfgFile::from_str("x.bus", text));
-        assert_eq!(v.axles.iter().map(|a| a.driven).collect::<Vec<_>>(), vec![true, false]);
+        assert_eq!(
+            v.axles.iter().map(|a| a.driven).collect::<Vec<_>>(),
+            vec![true, false]
+        );
     }
 
     #[test]
@@ -682,7 +1173,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("omsi_vehicle_couple_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("G Main.bus"), "[friendlyname]\nMB\nO530G\nDefault\n\n[coupling_back]\n0\n-4\n0.3\n\n[couple_back]\ng trail.BUS\nfalse\n").unwrap();
-        std::fs::write(dir.join("G Trail.bus"), "[scriptshare]\n\n[coupling_front]\n0\n4\n0.3\n").unwrap();
+        std::fs::write(
+            dir.join("G Trail.bus"),
+            "[scriptshare]\n\n[coupling_front]\n0\n4\n0.3\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("Solo.bus"), "[friendlyname]\nMB\nO530\nDefault\n").unwrap();
         std::fs::write(dir.join("Solo_KI.bus"), "[model]\nx.cfg\n").unwrap();
         let main = Vehicle::load(&dir.join("G Main.bus")).unwrap();
@@ -692,17 +1187,38 @@ mod tests {
         assert!(!trail.is_selectable() && trail.is_rear_section() && trail.script_share);
         assert!(!ki.is_selectable() && !ki.is_rear_section());
         // the case of the [couple_back] name does not matter
-        assert!(main.couple_back_path().unwrap().to_string_lossy().to_ascii_lowercase().ends_with("g trail.bus"));
+        assert!(
+            main.couple_back_path()
+                .unwrap()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("g trail.bus")
+        );
         let fronts = front_sections_of(&dir.join("G Trail.bus"));
         assert_eq!(fronts.len(), 1);
         assert_eq!(fronts[0].file_name().unwrap(), "G Main.bus");
         assert!(front_sections_of(&dir.join("Solo.bus")).is_empty());
         // a rear section that carries the front's [friendlyname] is still not offered
-        std::fs::write(dir.join("L Main.bus"), "[friendlyname]\nMB\nO530GL\nDefault\n\n[couple_back]\nL Trail.bus\nfalse\n").unwrap();
-        std::fs::write(dir.join("L Trail.bus"), "[friendlyname]\nMB\nO530GL\nDefault\n\n[coupling_front]\n0\n4\n0.3\n").unwrap();
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        std::fs::write(
+            dir.join("L Main.bus"),
+            "[friendlyname]\nMB\nO530GL\nDefault\n\n[couple_back]\nL Trail.bus\nfalse\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("L Trail.bus"),
+            "[friendlyname]\nMB\nO530GL\nDefault\n\n[coupling_front]\n0\n4\n0.3\n",
+        )
+        .unwrap();
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
         files.sort();
-        let offered: Vec<String> = offered_vehicles(&files).iter().map(|(f, _)| f.file_name().unwrap().to_string_lossy().to_string()).collect();
+        let offered: Vec<String> = offered_vehicles(&files)
+            .iter()
+            .map(|(f, _)| f.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
         assert_eq!(offered, vec!["G Main.bus", "L Main.bus", "Solo.bus"]);
         assert_eq!(front_sections_of(&dir.join("L Trail.bus")).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -713,12 +1229,18 @@ mod tests {
     /// `[model]` is a keyword, not the postfix, so the vehicle keeps its model.
     #[test]
     fn an_empty_registration_affix_keeps_the_next_keyword() {
-        let v = Vehicle::parse(&CfgFile::from_str("x.ovh", "[registration_free]\n\n[registration_automatic]\n\n[model]\nmodel\\model.cfg\n\n[sound]\ns.cfg\n"));
+        let v = Vehicle::parse(&CfgFile::from_str(
+            "x.ovh",
+            "[registration_free]\n\n[registration_automatic]\n\n[model]\nmodel\\model.cfg\n\n[sound]\ns.cfg\n",
+        ));
         assert_eq!(v.registration_mode, 3);
         assert_eq!(v.registration_affix, (String::new(), String::new()));
         assert_eq!(v.model.as_deref(), Some("model\\model.cfg"));
         // the stock shape (prefix "B-V ", blank postfix) is unchanged
-        let s = Vehicle::parse(&CfgFile::from_str("y.bus", "[registration_automatic]\nB-V \n\n[model]\nm.cfg\n"));
+        let s = Vehicle::parse(&CfgFile::from_str(
+            "y.bus",
+            "[registration_automatic]\nB-V \n\n[model]\nm.cfg\n",
+        ));
         assert_eq!(s.registration_affix, ("B-V ".to_string(), String::new()));
         assert_eq!(s.model.as_deref(), Some("m.cfg"));
     }
@@ -751,7 +1273,10 @@ mod tests {
         let v_bogie = Vehicle::parse(&CfgFile::from_str("tram.ovh", "[boogies]\n5.0\n0\n1\n"));
         assert!(v_bogie.is_rail());
 
-        let v_bus = Vehicle::parse(&CfgFile::from_str("bus.bus", "[friendlyname]\nMAN\nSD200\nStandard\n"));
+        let v_bus = Vehicle::parse(&CfgFile::from_str(
+            "bus.bus",
+            "[friendlyname]\nMAN\nSD200\nStandard\n",
+        ));
         assert!(!v_bus.is_rail());
     }
 
@@ -770,7 +1295,11 @@ mod tests {
         // Lead rail car with front and rear couplings
         std::fs::write(dir.join("Tram_1.ovh"), "[friendlyname]\nTatra\nKT4D\nDefault\n[type]\n2\n[coupling_front]\n0\n5\n0.3\n[coupling_back]\n0\n-5\n0.3\n").unwrap();
         // Consist vehicle coupling Tram_1
-        std::fs::write(dir.join("Tram_Consist.ovh"), "[couple_back]\nTram_1.ovh\nfalse\n").unwrap();
+        std::fs::write(
+            dir.join("Tram_Consist.ovh"),
+            "[couple_back]\nTram_1.ovh\nfalse\n",
+        )
+        .unwrap();
         let files = vec![dir.join("Tram_1.ovh"), dir.join("Tram_Consist.ovh")];
         let offered = offered_vehicles(&files);
         assert_eq!(offered.len(), 1);

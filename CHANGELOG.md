@@ -6,6 +6,16 @@ promoted to stable releases (see [docs/VERSIONING.md](docs/VERSIONING.md)); the 
 
 > VoyOMSI is a fork of openOMSI; the entries below up to the fork were written for openOMSI.
 
+## Unreleased
+
+### VoyOMSI
+
+- **Up to date with openOMSI 0.3.59** (openOMSI's `main` of 2026-12-08): every change openOMSI
+  made since the fork is in, under VoyOMSI's name; openOMSI's entries are in its own
+  [changelog](https://github.com/openOMSI-org/openOMSI/blob/main/CHANGELOG.md). VoySpeak, the
+  tablet, the short session codes and VoyOMSI's Discord application stay as they were.
+- The avatar and ambience packs are downloaded from openOMSI's releases.
+
 ## 1.0.2 - 2026-10-22
 
 ### VoyOMSI
