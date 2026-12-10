@@ -1309,6 +1309,15 @@ fn takes_feedback(steer: &Option<(String, f32, bool)>, ff: bool) -> bool {
 /// are assigned, the explicit layout takes complete ownership of them.
 /// Keep the steering's device kind with the value that actually won arbitration.
 /// A centred gamepad beside a wheel must not give the wheel gamepad smoothing.
+/// Whether a set-up device's steering axis steers, given whether a force-feedback wheel set up
+/// to steer is connected. With such a wheel only it steers: the steering went to whichever
+/// device was turned furthest, so a button box's or joystick's X axis also set up to steer,
+/// resting a little off its centre, pulled the bus to that side whenever the wheel was held
+/// straight.
+fn set_up_axis_steers(ff_wheel_steers: bool, gamepad: bool, ff_capable: bool) -> bool {
+    !ff_wheel_steers || (!gamepad && ff_capable)
+}
+
 fn set_steering(out: &mut Analog, value: f32, stick: bool, wheel: Option<(u64, f32)>) {
     if out.steering.is_none_or(|old| value.abs() > old.abs()) {
         out.steering = Some(value);
@@ -1711,6 +1720,7 @@ impl Controllers {
         let mut steering_taken = pads
             .iter()
             .any(|(cfg, c)| !c.gamepad && c.ff_capable && cfg.is_some_and(DeviceCfg::steers));
+        let ff_wheel_steers = steering_taken;
         let ambiguous_wheels: Vec<_> = pads
             .iter()
             .filter(|(cfg, device)| {
@@ -1744,6 +1754,17 @@ impl Controllers {
                         };
                         if matches!(f, Func::Steering) {
                             steering_set_up = true;
+                            if !set_up_axis_steers(ff_wheel_steers, c.gamepad, c.ff_capable) {
+                                let key = format!("steer-ignored:{}", c.name);
+                                if !self.announced.contains(&key) {
+                                    log::info!(
+                                        "game controller {}: its axis {k} is set up to steer, but a force-feedback wheel steers",
+                                        c.name
+                                    );
+                                    self.announced.push(key);
+                                }
+                                continue;
+                            }
                             let (steering, position) = wheel_steering(
                                 v,
                                 inverted,

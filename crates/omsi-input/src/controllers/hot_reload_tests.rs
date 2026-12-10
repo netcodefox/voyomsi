@@ -466,3 +466,14 @@ fn explicit_wheel_axis_survives_cfg_round_trip_and_follows_the_steering_winner()
     let mut disconnected = Controllers::with_devices(no_hardware(), configured);
     assert!(disconnected.poll().physical_wheel.is_none());
 }
+
+#[test]
+fn a_force_feedback_wheel_keeps_the_steering_from_other_set_up_axes() {
+    // a G29 set up to steer, beside a joystick whose X axis is set up to steer too
+    assert!(set_up_axis_steers(true, false, true));
+    assert!(!set_up_axis_steers(true, false, false));
+    assert!(!set_up_axis_steers(true, true, false));
+    // without such a wheel every set-up steering axis still counts
+    assert!(set_up_axis_steers(false, false, false));
+    assert!(set_up_axis_steers(false, true, false));
+}
