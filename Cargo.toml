@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/omsi-cfg",
+    "crates/omsi-pack",
     "crates/omsi-script",
     "crates/omsi-o3d",
     "crates/omsi-model",
@@ -10,6 +11,7 @@ members = [
     "crates/omsi-mapdraw",
     "crates/omsi-navigator",
     "crates/omsi-trolley",
+    "crates/omsi-transit",
     "crates/omsi-vehicle",
     "crates/omsi-timetable",
     "crates/omsi-content",
@@ -18,18 +20,24 @@ members = [
     "crates/omsi-render",
     "crates/omsi-sim",
     "crates/omsi-htmlengine",
+    "crates/omsi-htmlpage",
     "crates/omsi-audio",
     "crates/omsi-voice",
     "crates/omsi-net",
     "crates/omsi-plugin",
     "crates/omsi-plugin/demo",
+    "crates/omsi-plugin/native-demo",
     "crates/omsi-ui",
+    "crates/omsi-settings-ui",
+    "crates/omsi-multiplayer-ui",
     "crates/omsi-launcher-core",
     "crates/omsi-launcher-api",
     "crates/omsi-launcher-model",
+    "crates/omsi-steam",
     "crates/omsi-admin",
     "crates/omsi-lan",
     "crates/omsi-serverlist",
+    "crates/omsi-remote",
     "crates/omsi-platform",
     "crates/omsi-guard",
     "crates/omsi-input",
@@ -42,6 +50,7 @@ members = [
     "crates/omsi-scene",
     "crates/omsi-photo",
     "crates/omsi-mt",
+    "crates/omsi-telemetry",
     "crates/omsi-app",
     "crates/omsi-srcscan",
     "tools/omsi-check",
@@ -62,12 +71,13 @@ log = "0.4"
 env_logger = "0.11"
 encoding_rs = "0.8"
 glam = "0.30"
+spade = "2"
 rayon = "1.10"
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }
 hashbrown = "0.17"
 smallvec = "1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 # (the world snapshot the simulation reads without a lock: `omsi-sim::world_data`)
 arc-swap = "1.7"
 rand = "0.10"
@@ -77,25 +87,28 @@ wgpu = { version = "29", default-features = false, features = ["std", "parking_l
 wgpu-hal = "29"
 naga = "29"
 winit = "0.30"
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 memmap2 = "0.9"
 pollster = "1.0"
 # (every picture format a mod or a photo may come in; DDS and TGA have readers of our own)
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "tga", "dds", "jpeg", "webp", "gif", "tiff", "hdr", "exr", "pnm", "qoi", "ico", "ff"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-zip = { version = "9.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+# (an address read as a browser reads it, WHATWG's URL standard: ureq's own)
+url = "2"
 sha2 = "0.11"
 # the LAN mods' encryption (X25519, HKDF, ChaCha20-Poly1305) and omsi-net's signatures
 ring = "0.17"
 flate2 = "1"
 # players' buses go over the wire packed with it (`lan_mods::pieces`)
-zstd = { version = "0.14", default-features = false }
+zstd = { version = "0.14.3", default-features = false }
 ab_glyph = "0.2"
-rfd = "0.17"
+rfd = "0.18"
 libc = "0.2"
 windows = "0.62"
+windows-core = "0.62"
 winresource = "0.1"
 
 [profile.release]
@@ -123,12 +136,12 @@ gpu-allocator = { git = "https://github.com/openOMSI-Project/gpu-allocator", rev
 # failures, Adapter::memory_info, GLES over ANGLE (Direct3D 11) on Windows, and fixes backported from
 # v30 (Vulkan acquire fence, out-of-memory checks, DX12 textureNumLevels, 3D texture init); every crate of the
 # fork that Cargo.lock lists is patched, or the fork's and crates.io's halves would not match
-wgpu = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-core = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-core-deps-apple = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-core-deps-emscripten = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-core-deps-windows-linux-android = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-hal = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-types = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-wgpu-naga-bridge = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
-naga = { git = "https://github.com/openOMSI-Project/wgpu-openomsi", rev = "4eb06e5bf8062be2978d93e95556a4dd83f1d3b8" }
+wgpu = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-core = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-core-deps-apple = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-core-deps-emscripten = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-core-deps-windows-linux-android = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-hal = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-types = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+wgpu-naga-bridge = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }
+naga = { git = "https://github.com/openOMSI-org/wgpu-openomsi", rev = "2c7697d2c41b49bd56771df049d367c3d43e1b00" }

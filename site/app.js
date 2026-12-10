@@ -253,7 +253,10 @@ const MD_ATTRS = {
 function safeUrl(value, image) {
   try {
     const u = new URL(value.trim(), `https://github.com/${REPO}/issues/`);
-    if (u.protocol === "https:" || u.protocol === "http:" || (!image && u.protocol === "mailto:")) return u.href;
+    // pictures only from GitHub itself (it proxies the others): a picture from anybody's host
+    // would tell that host every visitor's address
+    if (image) return u.protocol === "https:" && /(^|\.)(github\.com|githubusercontent\.com)$/.test(u.hostname) ? u.href : null;
+    if (u.protocol === "https:" || u.protocol === "http:" || u.protocol === "mailto:") return u.href;
   } catch {}
   return null;
 }

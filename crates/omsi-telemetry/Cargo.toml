@@ -1,0 +1,20 @@
+[package]
+name = "omsi-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The ticket printer and IBIS of the player's bus on a tablet in the same network: the devices found in the bus, their displays drawn from the bus's own textures, and a small paired web server whose taps press the keys in the game"
+
+[dependencies]
+omsi-sim = { path = "../omsi-sim" }
+omsi-model = { path = "../omsi-model" }
+omsi-geometry = { path = "../omsi-geometry" }
+omsi-texture = { path = "../omsi-texture" }
+glam.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ring.workspace = true
+image.workspace = true
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+qrcodegen = "1.8"

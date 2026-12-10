@@ -13,6 +13,7 @@
 //!   pause menu, photo mode and developer tools.
 
 pub mod atlas;
+pub mod cursor;
 pub mod edit;
 pub mod gpu;
 pub mod i18n;
@@ -23,7 +24,7 @@ pub mod text;
 pub mod theme;
 
 pub use atlas::{Atlas, Sprite};
-pub use gpu::{Draw, Gpu, Layer, Vertices};
+pub use gpu::{Attachments, Draw, Gpu, Layer, Vertices};
 pub use i18n::tr;
 pub use paint::{Color, Painter, Rect, Vertex};
 pub use text::{Fonts, Weight};

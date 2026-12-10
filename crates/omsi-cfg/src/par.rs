@@ -8,8 +8,10 @@
 //! thread and lets workers join in: every item goes to whoever is free first, the caller
 //! too, and the caller only ever waits for items a worker has already started.
 
+use std::any::Any;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The items' address, shared with the helpers (each index is claimed by one thread only).
 struct SendPtr<T>(*mut T);
@@ -32,6 +34,14 @@ struct Shared {
     /// only after claiming an index below `len`, and the call does not return before every
     /// claimed index is done, so it is never read after the call.
     body: usize,
+    /// The calling thread, woken by whoever finishes the last item (it sleeps while it waits
+    /// for items a helper has started: spinning there kept a core busy for nothing when the
+    /// helper had been descheduled).
+    caller: std::thread::Thread,
+    /// The first panic of an item: caught where it happened, so that every claimed item is
+    /// still counted (a panic leaving the call early would free the body and the items
+    /// while helpers still used them), and raised again on the caller once all are done.
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
 }
 
 /// Run `f` on every item, on the calling thread and on up to `helpers` workers of the
@@ -59,6 +69,8 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
         done: AtomicUsize::new(0),
         len,
         body: &body as *const &(dyn Fn(usize) + Sync) as usize,
+        caller: std::thread::current(),
+        panic: Mutex::new(None),
     });
     fn work(s: &Shared) {
         loop {
@@ -69,8 +81,12 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
             // SAFETY: see `Shared::body`: a claimed index keeps the caller (and so the
             // body it points to) waiting until `done` counts it.
             let body = unsafe { &*(s.body as *const &(dyn Fn(usize) + Sync)) };
-            body(i);
-            s.done.fetch_add(1, Ordering::AcqRel);
+            if let Err(p) = catch_unwind(AssertUnwindSafe(|| body(i))) {
+                s.panic.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(p);
+            }
+            if s.done.fetch_add(1, Ordering::AcqRel) + 1 == s.len {
+                s.caller.unpark();
+            }
         }
     }
     for _ in 0..helpers.min(len - 1) {
@@ -79,9 +95,19 @@ pub fn frame_each<T: Send, F: Fn(&mut T) + Sync>(items: &mut [T], helpers: usize
     }
     work(&shared);
     // Only items a helper is working on right now are left: wait for those, briefly.
+    // (a short spin first: most waits are a few microseconds; then asleep, woken by the last
+    // item, with a timeout as a net)
+    let spin_until = std::time::Instant::now() + std::time::Duration::from_micros(40);
     while shared.done.load(Ordering::Acquire) < len {
-        std::hint::spin_loop();
-        std::thread::yield_now();
+        if std::time::Instant::now() < spin_until {
+            std::hint::spin_loop();
+        } else {
+            std::thread::park_timeout(std::time::Duration::from_micros(300));
+        }
+    }
+    // every item is done and no helper touches the body again: an item's panic goes on here
+    if let Some(p) = shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        resume_unwind(p);
     }
 }
 
@@ -99,11 +125,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_panicking_item_waits_for_the_others_and_is_raised_after() {
+        let mut items: Vec<u32> = (0..256).collect();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            frame_each(&mut items, 4, |v| {
+                if *v == 7 {
+                    panic!("item 7");
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                *v += 1000;
+            });
+        }));
+        assert!(r.is_err());
+        // every other item was still visited, all before the call returned
+        assert_eq!(items.iter().filter(|&&v| v >= 1000).count(), 255);
+    }
+
+    #[test]
     fn every_item_once_with_and_without_helpers() {
         for helpers in [0, 1, 3, 16] {
             let mut v: Vec<u64> = (0..1000).collect();
             frame_each(&mut v, helpers, |x| *x = *x * 2 + 1);
-            assert!(v.iter().enumerate().all(|(i, &x)| x == i as u64 * 2 + 1), "helpers {helpers}");
+            assert!(
+                v.iter().enumerate().all(|(i, &x)| x == i as u64 * 2 + 1),
+                "helpers {helpers}"
+            );
         }
         let mut empty: Vec<u8> = Vec::new();
         frame_each(&mut empty, 4, |_| unreachable!());

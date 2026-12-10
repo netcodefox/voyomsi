@@ -13,14 +13,18 @@ pub mod admin;
 pub mod bans;
 pub mod commands;
 pub mod config;
+pub mod crew;
 pub mod game;
 pub mod gateway;
 pub mod voyspeak;
+pub mod handover;
 pub mod host;
 mod join;
-pub mod mirror;
 pub mod map_pack;
+pub mod mirror;
 pub mod mods;
+pub mod others;
+pub mod parked;
 pub mod passenger;
 pub mod public_list;
 pub mod remote;
@@ -70,3 +74,7 @@ pub mod variable_schema;
 
 pub mod clock;
 pub mod script_texture;
+
+pub mod freetex;
+#[cfg(test)]
+mod freetex_tests;

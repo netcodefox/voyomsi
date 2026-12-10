@@ -3,7 +3,9 @@
 //! `[triggers] 1 horn`: it doubles `throttle`, writes "seen at <Time>" into `note`,
 //! remembers `Time` as it last saw it, and holds `horn` down on odd whole seconds. With
 //! `[scripttexturelist]` it paints the first entry (see `AccessScriptTexture`), and it
-//! prices the passengers' tickets by the stops they ride (see `AccessTicketRequest`).
+//! prices the passengers' tickets by the stops they ride (see `AccessTicketRequest`). A
+//! negative `throttle` keeps it busy in its own code for that many seconds first, as a
+//! plugin waiting on the network does.
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static TIME: AtomicU32 = AtomicU32::new(0);
@@ -12,6 +14,9 @@ static STARTED: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
 pub extern "system" fn PluginStart(_owner: *mut std::ffi::c_void) {
     STARTED.fetch_add(1, Ordering::SeqCst);
+    if std::path::Path::new("print-on-stdout").exists() {
+        println!("{}", "demo plugin says hello ".repeat(400));
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -23,6 +28,9 @@ pub extern "system" fn PluginFinalize() {}
 pub unsafe extern "system" fn AccessVariable(index: u16, value: *mut f32, write: *mut u8) {
     unsafe {
         if index == 0 {
+            if *value < 0.0 {
+                std::thread::sleep(std::time::Duration::from_secs_f32(-*value));
+            }
             *value *= 2.0;
             *write = 1;
         }
@@ -82,7 +90,10 @@ static POINTER: AtomicU32 = AtomicU32::new(0);
 #[unsafe(no_mangle)]
 pub extern "system" fn AccessScriptTexturePointer(index: u16, kind: i32, x: f32, y: f32) {
     if index == 0 {
-        POINTER.store(u32::from_le_bytes([x as u8, y as u8, kind as u8, 1]), Ordering::SeqCst);
+        POINTER.store(
+            u32::from_le_bytes([x as u8, y as u8, kind as u8, 1]),
+            Ordering::SeqCst,
+        );
     }
 }
 
@@ -93,7 +104,13 @@ pub extern "system" fn AccessScriptTexturePointer(index: u16, kind: i32, x: f32,
 /// # Safety
 /// `pixels` is `width` x `height` RGBA bytes, `write` points to a Boolean.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn AccessScriptTexture(index: u16, width: i32, height: i32, pixels: *mut u8, write: *mut u8) {
+pub unsafe extern "system" fn AccessScriptTexture(
+    index: u16,
+    width: i32,
+    height: i32,
+    pixels: *mut u8,
+    write: *mut u8,
+) {
     unsafe {
         if index != 0 || width <= 0 || height <= 0 {
             return;
@@ -157,7 +174,11 @@ pub unsafe extern "system" fn AccessTicketRequest(
         let n = destination_number - stop_number;
         *price = n as f32 * 10.0;
         let put = |buf: *mut u16, text: &str| {
-            let t: Vec<u16> = text.encode_utf16().take(255).chain(std::iter::once(0)).collect();
+            let t: Vec<u16> = text
+                .encode_utf16()
+                .take(255)
+                .chain(std::iter::once(0))
+                .collect();
             std::ptr::copy_nonoverlapping(t.as_ptr(), buf, t.len());
         };
         put(name, &format!("{dest}, {n} stops"));

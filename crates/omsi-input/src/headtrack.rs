@@ -5,6 +5,9 @@
 //! On Windows VoyOMSI also reads NaturalPoint's native NPClient interface directly when
 //! available, and keeps opentrack's `FT_SharedMem` output as a fallback. A recent UDP pose wins
 //! over native TrackIR, which in turn wins over `FT_SharedMem`.
+//!
+//! A Tobii eye tracker can also be read natively, without opentrack (`crate::tobii`); the
+//! camera draws every source's poses through `crate::head_filter`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,43 +26,53 @@ impl HeadPose {
     /// (0x829860) moves its camera across by `-x` of the TrackIR pose, which opentrack fills
     /// with its own x: a head moved to the right took the camera to the left (#1157).
     pub fn seat_offset(&self) -> glam::Vec3 {
-        glam::Vec3::new(-self.pos[0], -self.pos[2], self.pos[1]).clamp(glam::Vec3::splat(-60.0), glam::Vec3::splat(60.0)) / 100.0
+        glam::Vec3::new(-self.pos[0], -self.pos[2], self.pos[1])
+            .clamp(glam::Vec3::splat(-60.0), glam::Vec3::splat(60.0))
+            / 100.0
     }
+
+    /// The pose seen from `centre`: the head's way from there, its turn the short way round.
+    pub fn from_centre(&self, centre: &HeadPose) -> HeadPose {
+        let turn = |a: f32, b: f32| (a - b + 180.0).rem_euclid(360.0) - 180.0;
+        HeadPose {
+            pos: [0, 1, 2].map(|i| self.pos[i] - centre.pos[i]),
+            rot: [0, 1, 2].map(|i| turn(self.rot[i], centre.rot[i])),
+        }
+    }
+}
+
+/// opentrack's last pose: when it came, its number and the time since the one before (s).
+#[derive(Clone, Copy)]
+struct Udp {
+    pose: HeadPose,
+    at: Instant,
+    seq: u64,
+    interval: f32,
+}
+
+/// A pose from opentrack into `slot`, numbered.
+fn put(slot: &Mutex<Option<Udp>>, pose: HeadPose) {
+    let now = Instant::now();
+    let mut l = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let (seq, interval) = match *l {
+        Some(u) => (u.seq + 1, now.saturating_duration_since(u.at).as_secs_f32()),
+        None => (0, 0.004),
+    };
+    *l = Some(Udp {
+        pose,
+        at: now,
+        seq,
+        interval,
+    });
 }
 
 pub struct HeadTracker {
-    last: Arc<Mutex<Option<(HeadPose, Instant)>>>,
-    /// The two last poses the frames have seen (the one before, the newest), to draw the
-    /// head between them: see [`between_poses`].
-    seen: Mutex<[Option<(HeadPose, Instant)>; 2]>,
-}
-
-/// The longest gap between two poses that is still a stream to draw the head along: a gap
-/// longer than that is a tracker that stopped and started again, and its newest pose is
-/// taken as it is.
-const STREAM_GAP: Duration = Duration::from_millis(100);
-
-/// The head at `now`, drawn along the poses as they came (`before` and `newest`, with the
-/// times they arrived): one pose interval behind the newest, so that it moves at every
-/// frame. The poses come at the tracker's rate (a webcam's 30 a second, TrackIR's 120,
-/// opentrack's own), not the frame rate: the newest pose taken each frame turned the view
-/// in steps - several frames still, then a jump - which looks like a picture out of step with
-/// the screen, and like a shaking head where the steps were small (#2216, #1983).
-pub fn between_poses(before: Option<(HeadPose, Instant)>, newest: (HeadPose, Instant), now: Instant) -> HeadPose {
-    let Some((p0, t0)) = before else { return newest.0 };
-    let (p1, t1) = newest;
-    let gap = t1.saturating_duration_since(t0);
-    if gap.is_zero() || gap > STREAM_GAP {
-        return p1;
-    }
-    let f = (now.saturating_duration_since(t1).as_secs_f32() / gap.as_secs_f32()).clamp(0.0, 1.0);
-    let lerp = |a: f32, b: f32| a + (b - a) * f;
-    // (the turns the short way round)
-    let turn = |a: f32, b: f32| a + ((b - a + 180.0).rem_euclid(360.0) - 180.0) * f;
-    HeadPose {
-        pos: [lerp(p0.pos[0], p1.pos[0]), lerp(p0.pos[1], p1.pos[1]), lerp(p0.pos[2], p1.pos[2])],
-        rot: [turn(p0.rot[0], p1.rot[0]), turn(p0.rot[1], p1.rot[1]), turn(p0.rot[2], p1.rot[2])],
-    }
+    last: Arc<Mutex<Option<Udp>>>,
+    /// The opentrack, native TrackIR or freetrack pose taken as the middle
+    /// (`recenter_every_source`): their poses are given from there.
+    centre: Mutex<HeadPose>,
+    /// A Tobii eye tracker read natively (`crate::tobii`), when the source asks for one.
+    tobii: Option<crate::tobii::Tobii>,
 }
 
 impl HeadTracker {
@@ -74,7 +87,9 @@ impl HeadTracker {
         let sock = match std::net::UdpSocket::bind(("0.0.0.0", port)) {
             Ok(s) => Some(s),
             Err(e) if cfg!(windows) => {
-                log::warn!("head tracking: cannot listen on UDP port {port} ({e}), reading opentrack's freetrack output only");
+                log::warn!(
+                    "head tracking: cannot listen on UDP port {port} ({e}), reading opentrack's freetrack output only"
+                );
                 None
             }
             Err(e) => {
@@ -88,7 +103,7 @@ impl HeadTracker {
             let _ = sock.set_read_timeout(Some(Duration::from_millis(wait)));
         }
         let listening = sock.is_some();
-        let last: Arc<Mutex<Option<(HeadPose, Instant)>>> = Arc::default();
+        let last: Arc<Mutex<Option<Udp>>> = Arc::default();
         let out = last.clone();
         std::thread::Builder::new()
             .name("head tracking".into())
@@ -117,7 +132,7 @@ impl HeadTracker {
                         #[cfg(windows)]
                         if last_udp.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
                             if let Some(pose) = npclient.poll().or_else(|| freetrack.poll()) {
-                                *out.lock().unwrap() = Some((pose, Instant::now()));
+                                put(&out, pose);
                             }
                         }
                         continue;
@@ -125,7 +140,9 @@ impl HeadTracker {
                     if n < 48 {
                         continue;
                     }
-                    let d = |i: usize| f64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap()) as f32;
+                    let d = |i: usize| {
+                        f64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().unwrap()) as f32
+                    };
                     let v = [d(0), d(1), d(2), d(3), d(4), d(5)];
                     if v.iter().any(|x| !x.is_finite()) {
                         continue;
@@ -138,25 +155,108 @@ impl HeadTracker {
                     {
                         last_udp = Some(Instant::now());
                     }
-                    *out.lock().unwrap() = Some((HeadPose { pos: [v[0], v[1], v[2]], rot: [v[3], v[4], v[5]] }, Instant::now()));
+                    put(
+                        &out,
+                        HeadPose {
+                            pos: [v[0], v[1], v[2]],
+                            rot: [v[3], v[4], v[5]],
+                        },
+                    );
                 }
             })
             .ok()?;
         if listening {
             log::info!("head tracking: listening for opentrack on UDP port {port}");
         }
-        Some(HeadTracker { last, seen: Mutex::new([None, None]) })
+        Some(HeadTracker {
+            last,
+            centre: Mutex::default(),
+            tobii: None,
+        })
     }
 
-    /// The pose, while poses keep coming (none for half a second: the head is centred),
-    /// drawn between the last two that came ([`between_poses`]).
-    pub fn pose(&self) -> Option<HeadPose> {
-        let newest = (*self.last.lock().ok()?).filter(|(_, t)| t.elapsed() < Duration::from_millis(500))?;
-        let mut seen = self.seen.lock().ok()?;
-        if seen[1].map(|s| s.1) != Some(newest.1) {
-            *seen = [seen[1], Some(newest)];
+    /// The source the setting `head_tracking_source` names: "opentrack" (its UDP output,
+    /// native TrackIR and freetrack, as `start`), "tobii" (a Tobii eye tracker natively,
+    /// `crate::tobii`) or "auto" (both: opentrack's pose while it comes - its own curves -
+    /// else the tracker's). On Windows, `window_handle` is the native game window used by
+    /// NPClient. (Tobii's runtime is Windows' only: elsewhere this is `start`, a port that
+    /// cannot be had tried again as before.)
+    pub fn start_with(
+        port: u16,
+        source: &str,
+        tobii: crate::tobii::Options,
+        window_handle: Option<isize>,
+    ) -> Option<HeadTracker> {
+        let reader =
+            (cfg!(windows) && source != "opentrack").then(|| crate::tobii::Tobii::start(tobii));
+        let udp = if source == "tobii" {
+            None
+        } else {
+            HeadTracker::start(port, window_handle)
+        };
+        match (udp, reader) {
+            (Some(mut t), r) => {
+                t.tobii = r;
+                Some(t)
+            }
+            (None, Some(r)) => Some(HeadTracker {
+                last: Arc::default(),
+                centre: Mutex::default(),
+                tobii: Some(r),
+            }),
+            (None, None) => None,
         }
-        Some(between_poses(seen[0], newest, Instant::now()))
+    }
+
+    /// The Tobii tracker's middle taken anew where the head is now (as the view is put
+    /// straight; opentrack centres in opentrack).
+    pub fn recenter(&self) {
+        if let Some(t) = &self.tobii {
+            t.recenter();
+        }
+    }
+
+    /// Every source's middle taken anew where the head is now (a key or a button of its own,
+    /// which leaves the view as it is): opentrack's, native TrackIR's or freetrack's pose as it
+    /// comes now, and the Tobii tracker's.
+    pub fn recenter_every_source(&self) {
+        if let (Some(u), Ok(mut c)) = (self.udp(), self.centre.lock()) {
+            *c = u.pose;
+        }
+        self.recenter();
+    }
+
+    /// The Tobii tracker's settings as they are now (they may change in the game's options).
+    pub fn set_tobii(&self, o: crate::tobii::Options) {
+        if let Some(t) = &self.tobii {
+            t.set_options(o);
+        }
+    }
+
+    /// The latest pose for the camera's filter (`crate::head_filter`), while poses keep coming
+    /// (none for half a second: the head is centred): opentrack's, else the Tobii tracker's.
+    /// The filter draws the head between the poses as they come, so the view turns at every
+    /// frame and not in the tracker's steps (#2216, #1983).
+    pub fn sample(&self) -> Option<crate::head_filter::Sample> {
+        let centre = self.centre.lock().map(|c| *c).unwrap_or_default();
+        let udp = self.udp().map(|u| crate::head_filter::Sample {
+            pose: u.pose.from_centre(&centre),
+            gain: [1.0; 3],
+            edge: 0.0,
+            seq: u.seq,
+            at: u.at,
+            interval: u.interval,
+            tobii: false,
+        });
+        udp.or_else(|| self.tobii.as_ref().and_then(|t| t.sample()))
+    }
+
+    /// opentrack's (native TrackIR's, freetrack's) pose as it came, while poses keep coming.
+    fn udp(&self) -> Option<Udp> {
+        self.last
+            .lock()
+            .ok()
+            .and_then(|l| l.filter(|u| u.at.elapsed() < Duration::from_millis(500)))
     }
 }
 
@@ -173,11 +273,11 @@ fn freetrack_pose(yaw: f32, pitch: f32, roll: f32, x: f32, y: f32, z: f32) -> He
 
 #[cfg(windows)]
 mod freetrack {
-    use super::{freetrack_pose, HeadPose};
+    use super::{HeadPose, freetrack_pose};
     use std::time::{Duration, Instant};
-    use windows::core::w;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_READ};
+    use windows::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW};
+    use windows::core::w;
 
     /// `FTData`: DataID, CamWidth, CamHeight (i32), Yaw, Pitch, Roll, X, Y, Z (f32), ...
     const FIELDS: usize = 9;
@@ -198,13 +298,17 @@ mod freetrack {
         /// A new pose, when opentrack has written one since the last call.
         pub fn poll(&mut self) -> Option<HeadPose> {
             if self.view.is_none() {
-                if self.tried.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                if self
+                    .tried
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                {
                     return None;
                 }
                 self.tried = Some(Instant::now());
                 // SAFETY: plain Win32 calls; the view stays mapped for the life of the game.
                 unsafe {
-                    let handle = OpenFileMappingW(FILE_MAP_READ.0, false, w!("FT_SharedMem")).ok()?;
+                    let handle =
+                        OpenFileMappingW(FILE_MAP_READ.0, false, w!("FT_SharedMem")).ok()?;
                     let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, FIELDS * 4);
                     if view.Value.is_null() {
                         let _ = windows::Win32::Foundation::CloseHandle(handle);
@@ -235,7 +339,6 @@ mod freetrack {
     }
 }
 
-
 #[cfg(windows)]
 mod npclient {
     use super::HeadPose;
@@ -243,12 +346,12 @@ mod npclient {
     use std::mem::transmute_copy;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
-    use windows::core::{s, w, PCWSTR};
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        HKEY_CURRENT_USER, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
     };
+    use windows::core::{PCWSTR, s, w};
 
     type NpResult = i32;
 
@@ -330,11 +433,14 @@ mod npclient {
 
     impl Reader {
         pub fn new(hwnd: Option<isize>) -> Self {
-            let native_enabled = omsi_cfg::flags::OMSI_TRACKIR_NATIVE.live_os()
+            let native_enabled = omsi_cfg::flags::OMSI_TRACKIR_NATIVE
+                .live_os()
                 .map(|v| v != "0")
                 .unwrap_or(true);
             if !native_enabled {
-                log::info!("head tracking: native TrackIR NPClient disabled by OMSI_TRACKIR_NATIVE=0");
+                log::info!(
+                    "head tracking: native TrackIR NPClient disabled by OMSI_TRACKIR_NATIVE=0"
+                );
             }
             Self {
                 native: None,
@@ -383,7 +489,10 @@ mod npclient {
             let mut candidates = Vec::new();
 
             if let Some(dir) = Self::dll_path() {
-                if dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+                if dir
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                {
                     candidates.push(dir.clone());
                 } else {
                     candidates.push(dir.join("NPClient64.dll"));
@@ -393,14 +502,23 @@ mod npclient {
 
             // Keep conventional fallbacks as well. This helps installations where
             // the registry value is missing or stale but the standard TrackIR 5 directory exists.
-            candidates.push(Path::new(r"C:\Program Files (x86)\NaturalPoint\TrackIR5\NPClient64.dll").to_path_buf());
-            candidates.push(Path::new(r"C:\Program Files\NaturalPoint\TrackIR5\NPClient64.dll").to_path_buf());
+            candidates.push(
+                Path::new(r"C:\Program Files (x86)\NaturalPoint\TrackIR5\NPClient64.dll")
+                    .to_path_buf(),
+            );
+            candidates.push(
+                Path::new(r"C:\Program Files\NaturalPoint\TrackIR5\NPClient64.dll").to_path_buf(),
+            );
 
             for path in candidates {
                 if !path.is_file() {
                     continue;
                 }
-                let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+                let wide: Vec<u16> = path
+                    .to_string_lossy()
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
                 if let Ok(dll) = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) } {
                     return Some((dll, path));
                 }
@@ -420,7 +538,10 @@ mod npclient {
             if self.native.is_some() {
                 return Some(());
             }
-            if self.tried.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            if self
+                .tried
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+            {
                 return None;
             }
             self.tried = Some(Instant::now());
@@ -430,7 +551,10 @@ mod npclient {
                 Some((
                     Self::symbol::<RegisterWindowHandle>(dll, s!("NP_RegisterWindowHandle"))?,
                     Self::symbol::<UnregisterWindowHandle>(dll, s!("NP_UnregisterWindowHandle"))?,
-                    Self::symbol::<RegisterProgramProfileId>(dll, s!("NP_RegisterProgramProfileID"))?,
+                    Self::symbol::<RegisterProgramProfileId>(
+                        dll,
+                        s!("NP_RegisterProgramProfileID"),
+                    )?,
                     Self::symbol::<QueryVersion>(dll, s!("NP_QueryVersion"))?,
                     Self::symbol::<RequestData>(dll, s!("NP_RequestData"))?,
                     Self::symbol::<GetData>(dll, s!("NP_GetData"))?,
@@ -450,10 +574,13 @@ mod npclient {
                 stop_transmission,
             ) = symbols;
 
-            let hwnd = self.hwnd.map(|h| h as *mut c_void).unwrap_or(std::ptr::null_mut());
+            let hwnd = self
+                .hwnd
+                .map(|h| h as *mut c_void)
+                .unwrap_or(std::ptr::null_mut());
             let register_result = unsafe { register_window(hwnd) };
             if register_result != 0 {
-                                return None;
+                return None;
             }
 
             let mut version = 0u16;
@@ -467,7 +594,9 @@ mod npclient {
 
             let profile_result = unsafe { register_profile(PROFILE_ID) };
             if profile_result != 0 {
-                log::warn!("head tracking: TrackIR NPClient rejected profile ID {PROFILE_ID} (result {profile_result})");
+                log::warn!(
+                    "head tracking: TrackIR NPClient rejected profile ID {PROFILE_ID} (result {profile_result})"
+                );
             }
 
             let request_result = unsafe { request_data(NP_REQUEST) };
@@ -515,7 +644,8 @@ mod npclient {
                 return None;
             }
 
-            if native.last_frame.replace(data.w_p_frame_signature) == Some(data.w_p_frame_signature) {
+            if native.last_frame.replace(data.w_p_frame_signature) == Some(data.w_p_frame_signature)
+            {
                 return None;
             }
 
@@ -565,39 +695,108 @@ mod tests {
 
     #[test]
     fn freetrack_pose_is_in_cm_and_degrees() {
-        let p = freetrack_pose(-0.5f32.to_radians() * 60.0, 10f32.to_radians(), 5f32.to_radians(), 15.0, -20.0, 100.0);
-        assert!((p.rot[0] - 30.0).abs() < 1e-3 && (p.rot[1] + 10.0).abs() < 1e-3 && (p.rot[2] - 5.0).abs() < 1e-3);
+        let p = freetrack_pose(
+            -0.5f32.to_radians() * 60.0,
+            10f32.to_radians(),
+            5f32.to_radians(),
+            15.0,
+            -20.0,
+            100.0,
+        );
+        assert!(
+            (p.rot[0] - 30.0).abs() < 1e-3
+                && (p.rot[1] + 10.0).abs() < 1e-3
+                && (p.rot[2] - 5.0).abs() < 1e-3
+        );
         assert_eq!(p.pos, [1.5, -2.0, 10.0]);
-    }
-
-    /// Poses 1/30 s apart (a webcam's tracker): the head is drawn between them at every
-    /// frame, one interval behind, the yaw the short way across 180 degrees (#2216).
-    #[test]
-    fn the_head_moves_between_the_poses() {
-        let t0 = Instant::now();
-        let gap = Duration::from_micros(33_333);
-        let t1 = t0 + gap;
-        let p0 = HeadPose { pos: [0.0, 0.0, 0.0], rot: [170.0, 0.0, 0.0] };
-        let p1 = HeadPose { pos: [2.0, 0.0, 0.0], rot: [-170.0, 4.0, 0.0] };
-        let at = |d: Duration| between_poses(Some((p0, t0)), (p1, t1), t1 + d);
-        assert_eq!(at(Duration::ZERO).pos[0], 0.0);
-        let half = at(gap / 2);
-        assert!((half.pos[0] - 1.0).abs() < 1e-3 && (half.rot[1] - 2.0).abs() < 1e-3, "{half:?}");
-        assert!((half.rot[0] - 180.0).abs() < 1e-3, "{half:?}");
-        assert_eq!(at(gap * 3).pos[0], 2.0);
-        // the first pose, and one after a pause: as it is
-        assert_eq!(between_poses(None, (p1, t1), t1).pos[0], 2.0);
-        assert_eq!(between_poses(Some((p0, t0)), (p1, t0 + Duration::from_millis(400)), t0 + Duration::from_millis(400)).pos[0], 2.0);
     }
 
     /// The head 10 cm to the right (opentrack's x -10), 5 cm up and 20 cm back: the eye goes
     /// right, up and back with it (#1157).
     #[test]
     fn the_eye_follows_the_head_across() {
-        let p = HeadPose { pos: [-10.0, 5.0, 20.0], rot: [0.0; 3] };
+        let p = HeadPose {
+            pos: [-10.0, 5.0, 20.0],
+            rot: [0.0; 3],
+        };
         let o = p.seat_offset();
-        assert!((o.x - 0.1).abs() < 1e-6 && (o.y + 0.2).abs() < 1e-6 && (o.z - 0.05).abs() < 1e-6, "{o}");
+        assert!(
+            (o.x - 0.1).abs() < 1e-6 && (o.y + 0.2).abs() < 1e-6 && (o.z - 0.05).abs() < 1e-6,
+            "{o}"
+        );
         // (held within 60 cm)
-        assert!((HeadPose { pos: [-200.0, 0.0, 0.0], rot: [0.0; 3] }.seat_offset().x - 0.6).abs() < 1e-6);
+        assert!(
+            (HeadPose {
+                pos: [-200.0, 0.0, 0.0],
+                rot: [0.0; 3]
+            }
+            .seat_offset()
+            .x - 0.6)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    fn tracker(tobii: Option<crate::tobii::Tobii>) -> HeadTracker {
+        HeadTracker {
+            last: Arc::default(),
+            centre: Mutex::default(),
+            tobii,
+        }
+    }
+
+    fn close(a: HeadPose, b: HeadPose) -> bool {
+        (0..3).all(|i| (a.pos[i] - b.pos[i]).abs() < 1e-4 && (a.rot[i] - b.rot[i]).abs() < 1e-4)
+    }
+
+    /// opentrack's pose is given from the middle taken where the head was, its turn the short
+    /// way round; F1's recentre leaves opentrack's poses as they come.
+    #[test]
+    fn opentracks_pose_is_given_from_the_middle_taken() {
+        let t = tracker(None);
+        let turned = HeadPose {
+            pos: [-4.0, 2.0, 6.0],
+            rot: [175.0, -8.0, 3.0],
+        };
+        put(&t.last, turned);
+        t.recenter();
+        assert!(close(t.sample().unwrap().pose, turned));
+        t.recenter_every_source();
+        assert!(close(t.sample().unwrap().pose, HeadPose::default()));
+        put(
+            &t.last,
+            HeadPose {
+                pos: [-1.0, 2.0, 6.0],
+                rot: [-175.0, -8.0, 3.0],
+            },
+        );
+        assert!(close(
+            t.sample().unwrap().pose,
+            HeadPose {
+                pos: [3.0, 0.0, 0.0],
+                rot: [10.0, 0.0, 0.0]
+            }
+        ));
+    }
+
+    /// With opentrack's poses coming and a Tobii reader there as well ("auto"), the recentre
+    /// takes opentrack's pose as the middle and the Tobii tracker's middle anew.
+    #[test]
+    fn the_recentre_takes_opentracks_pose_while_a_tobii_reader_is_there_too() {
+        let t = tracker(Some(crate::tobii::Tobii::holding(
+            [0.0, 0.0, 600.0],
+            [0.0; 3],
+        )));
+        put(
+            &t.last,
+            HeadPose {
+                pos: [5.0, -3.0, 1.0],
+                rot: [20.0, 4.0, -2.0],
+            },
+        );
+        t.recenter_every_source();
+        let s = t.sample().unwrap();
+        assert!(!s.tobii && close(s.pose, HeadPose::default()));
+        assert!(!t.tobii.as_ref().unwrap().has_centre());
     }
 }

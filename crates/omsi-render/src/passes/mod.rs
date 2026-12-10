@@ -7,10 +7,12 @@ use super::*;
 pub(crate) mod batch;
 mod cull;
 mod effects;
+mod ground;
 mod headlamp_shadow;
 mod main_pass;
 mod post;
 mod precip_map;
+mod temporal;
 pub(crate) use precip_map::*;
 mod prepass;
 mod setup;
@@ -19,8 +21,13 @@ mod shadow_plan;
 mod submit;
 
 pub(crate) use batch::DrawPlan;
-pub(crate) use headlamp_shadow::{headlamp_shadow, lamp_shadow_code, own_headlamp, VehicleBox};
-pub(crate) use shadow::LampTiles;
+pub(crate) use ground::GroundPlan;
+pub(crate) use headlamp_shadow::{
+    HEADLAMP_SHADOW_REACH, VehicleBox, headlamp_shadow, own_headlamp,
+};
+#[cfg(test)]
+pub(crate) use setup::glass_picture_needed;
+pub(crate) use shadow::{CabinMotion, LampTiles};
 pub(crate) use shadow_plan::ShadowPlan;
 
 /// The frame's switches from the environment: read once at the start of every frame
@@ -55,11 +62,12 @@ pub(crate) struct FrameEnv {
     pub skip_pipe: Option<&'static str>,
     pub no_bundles: bool,
     pub no_msaa_prepass: bool,
-    pub no_main_split: bool,
+    pub main_split: bool,
     pub no_post_split: bool,
     pub no_smoke: bool,
     pub no_snowfall: bool,
     pub no_rain: bool,
+    pub no_ground_pass: bool,
     pub no_precip_roof: bool,
     pub no_coronas: bool,
     pub no_glare: bool,
@@ -98,11 +106,12 @@ impl FrameEnv {
             skip_pipe: omsi_cfg::flags::OMSI_SKIP_PIPE.var(),
             no_bundles: omsi_cfg::flags::OMSI_NO_BUNDLES.is_set(),
             no_msaa_prepass: omsi_cfg::flags::OMSI_NO_MSAA_PREPASS.is_set(),
-            no_main_split: omsi_cfg::flags::OMSI_NO_MAIN_SPLIT.is_set(),
+            main_split: omsi_cfg::flags::OMSI_MAIN_SPLIT.is_set(),
             no_post_split: omsi_cfg::flags::OMSI_NO_POST_SPLIT.is_set(),
             no_smoke: omsi_cfg::flags::OMSI_NO_SMOKE.is_set(),
             no_snowfall: omsi_cfg::flags::OMSI_NO_SNOWFALL.is_set(),
             no_rain: omsi_cfg::flags::OMSI_NO_RAIN.is_set(),
+            no_ground_pass: omsi_cfg::flags::OMSI_NO_GROUND_PASS.is_set(),
             no_precip_roof: omsi_cfg::flags::OMSI_NO_PRECIP_ROOF.is_set(),
             no_coronas: omsi_cfg::flags::OMSI_NO_CORONAS.is_set(),
             no_glare: omsi_cfg::flags::OMSI_NO_GLARE.is_set(),
@@ -125,6 +134,9 @@ pub(crate) struct FrameArgs<'a> {
     pub exclude_texture: Option<TextureId>,
     pub projection: Option<Mat4>,
     pub second_eye: bool,
+    /// The window's own view (including a triple screen's panels), not a mirror, an off-screen
+    /// picture or a headset eye: only such a frame may use the nightmap glow setting.
+    pub main_view: bool,
 }
 
 /// What every phase of a frame shares: the view drawn, the frame's mode switches and its
@@ -138,20 +150,26 @@ pub(crate) struct FrameCtx<'a> {
     pub exclude_texture: Option<TextureId>,
     pub projection: Option<Mat4>,
     pub second_eye: bool,
+    pub main_view: bool,
     /// the render origin
     pub ro: DVec3,
     /// the window's width (the HUD is drawn at the window's size)
     pub full_w: u32,
+    /// temporal upscaling draws this frame: the window's own picture, at the size it scales up
+    pub temporal_frame: bool,
     /// the 3D picture's size (smaller than the window's with a render scale)
     pub width: u32,
     pub height: u32,
     pub vanilla_fxaa: bool,
+    /// Driving motion blur of this frame (0 off .. 1 at full strength).
+    pub motion_blur: f32,
     pub glass_on: bool,
     pub scaled: bool,
     pub scene_target: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     pub aspect: f32,
     pub cam_rel: Vec3,
     pub xr_view: bool,
+    pub eye_color: bool,
     pub lead_view: bool,
     pub enhanced_frame: bool,
     pub enhanced: bool,
@@ -162,6 +180,8 @@ pub(crate) struct FrameCtx<'a> {
     pub lamp_shadows: Vec<LampShadow>,
     pub rt_frame: bool,
     pub ao_on: bool,
+    /// The frame may lay the terrain's paint into one albedo picture (see `plan_ground`).
+    pub ground_ok: bool,
     pub prepass_on: bool,
     pub prepass_reach: f32,
     pub dt: f32,
@@ -171,13 +191,17 @@ pub(crate) struct FrameCtx<'a> {
 impl FrameCtx<'_> {
     /// where the 3D picture is drawn: the scaled target, or the window's own
     pub(crate) fn scene_view(&self) -> &wgpu::TextureView {
-        self.scene_target.as_ref().map(|t| &t.0).unwrap_or(self.target)
+        self.scene_target
+            .as_ref()
+            .map(|t| &t.0)
+            .unwrap_or(self.target)
     }
 }
 
 /// OMSI_GPU_TIMERS: the query set of this frame (when it is timed) and the passes timed
 /// so far.
 pub(crate) struct PassTimers {
+    pub view: usize,
     pub set: Option<wgpu::QuerySet>,
     pub timed: Vec<&'static str>,
 }
@@ -190,7 +214,10 @@ pub(crate) struct StageClock {
 
 impl StageClock {
     pub(crate) fn new(with_overlays: bool) -> StageClock {
-        StageClock { t: std::time::Instant::now(), with_overlays }
+        StageClock {
+            t: std::time::Instant::now(),
+            with_overlays,
+        }
     }
 
     pub(crate) fn stage(&mut self, r: &Renderer, window: &'static str, mirror: &'static str) {

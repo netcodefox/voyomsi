@@ -1,8 +1,8 @@
 // The public server list of VoyOMSI (see README.md beside this file). A server with
 // `public_server = 1` registers here and says it is alive every minute; the launcher and the
-// game read the list. One Durable Object keeps the listings in memory (a listing lives three
-// minutes past its last heartbeat, so a restarted object is right again within a minute) and
-// nothing is written to storage. A listing is shown only after the service has read the
+// game read the list. One Durable Object keeps the listings in its storage (an object evicted
+// from memory loses what it held there: see `ListingStore`); a listing lives three
+// minutes past its last heartbeat. A listing is shown only after the service has read the
 // server's own status page and found the challenge it gave at registration there.
 //
 //   POST /v1/register   {name, motd, map, max_players, version, protocol, web_port, address?, icon?}
@@ -13,7 +13,7 @@
 //   GET  /v1/servers/<id>/icon.png
 
 import { DurableObject } from "cloudflare:workers";
-import { TTL_MS, MIN_BEAT_MS, REVERIFY_MS, MAX_LISTINGS, MAX_PER_SOURCE, REGISTERS_PER_HOUR, MAX_BODY, Limiter, checkRegistration, checkIcon, statusProves, sourceKey, hex } from "./logic.js";
+import { TTL_MS, MIN_BEAT_MS, REVERIFY_MS, MAX_LISTINGS, MAX_PER_SOURCE, REGISTERS_PER_HOUR, MAX_BODY, Limiter, ListingStore, checkRegistration, cleanText, checkIcon, statusProves, sourceKey, hex } from "./logic.js";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -27,6 +27,33 @@ function json(body, status = 200, extra = {}) {
 
 const randomHex = (n) => hex(crypto.getRandomValues(new Uint8Array(n)));
 
+// a listing that has not proved itself this long after registering goes (it only takes room)
+const UNVERIFIED_MS = 10 * 60 * 1000;
+// the most of a server's status page that is read
+const MAX_STATUS = 65536;
+
+// The body of `r` as text, at most `max` bytes (null when it is longer): read piece by piece,
+// so a server cannot make the service hold an endless or huge answer in memory.
+async function boundedText(r, max) {
+  const len = Number(r.headers.get("content-length"));
+  if (Number.isFinite(len) && len > max) { r.body?.cancel(); return null; }
+  if (!r.body) return "";
+  const reader = r.body.getReader();
+  const parts = [];
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    n += value.byteLength;
+    if (n > max) { reader.cancel(); return null; }
+    parts.push(value);
+  }
+  const all = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) { all.set(p, o); o += p.byteLength; }
+  return new TextDecoder().decode(all);
+}
+
 async function sha256(text) {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))));
 }
@@ -35,14 +62,18 @@ export class List extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
-    this.listings = new Map();
+    this.listings = new ListingStore(ctx.storage);
+    // (no request is served before the listings are back from storage)
+    ctx.blockConcurrencyWhile(() => this.listings.load());
     // (a source is kept as a hash for the limits only, and forgotten with its listings)
     this.registers = new Limiter(REGISTERS_PER_HOUR, 60 * 60 * 1000);
     this.swept = 0;
   }
 
   forget(now) {
-    for (const [id, l] of this.listings) if (l.beat < now - TTL_MS) this.listings.delete(id);
+    for (const [id, l] of [...this.listings]) {
+      if (l.beat < now - TTL_MS || (!l.verifiedAt && now - l.registered > UNVERIFIED_MS)) this.listings.delete(id).catch(() => {});
+    }
     if (now - this.swept > 60000) { this.registers.sweep(now); this.swept = now; }
   }
 
@@ -54,6 +85,10 @@ export class List extends DurableObject {
     const checked = checkRegistration(body, ip, this.env);
     if (checked.error) return { status: 400, body: { error: checked.error } };
     const l = checked.listing;
+    // everything awaited comes before the checks: nothing may come between them and the set
+    // (another registration would run in between and pass the same checks)
+    const id = randomHex(8), token = randomHex(24), challenge = randomHex(16);
+    const tokenHash = await sha256(token);
     let icon = null;
     if (body.icon !== undefined) {
       icon = checkIcon(body.icon);
@@ -66,13 +101,12 @@ export class List extends DurableObject {
     for (const [id, o] of this.listings) {
       if (o.address !== l.address) continue;
       if (o.source !== source && o.verified) return { status: 409, body: { error: "this address is listed already" } };
-      this.listings.delete(id);
+      await this.listings.delete(id);
     }
     const mine = [...this.listings.values()].filter((o) => o.source === source).length;
     if (mine >= MAX_PER_SOURCE) return { status: 429, body: { error: `at most ${MAX_PER_SOURCE} servers per address` } };
     if (this.listings.size >= MAX_LISTINGS) return { status: 503, body: { error: "the list is full" } };
-    const id = randomHex(8), token = randomHex(24), challenge = randomHex(16);
-    this.listings.set(id, { id, tokenHash: await sha256(token), challenge, ...l, icon, source, players: 0, registered: now, beat: now, verified: false, verifiedAt: 0, lastTry: 0, error: "not checked yet" });
+    await this.listings.save({ id, tokenHash, challenge, ...l, icon, source, players: 0, registered: now, beat: now, verified: false, verifiedAt: 0, lastTry: 0, error: "not checked yet" });
     return { status: 200, body: { id, token, challenge, ttl: TTL_MS / 1000, interval: 60 } };
   }
 
@@ -80,11 +114,17 @@ export class List extends DurableObject {
     l.lastTry = now;
     try {
       const ctl = new AbortController();
+      // the time covers the whole answer, its body too
       const timer = setTimeout(() => ctl.abort(), 5000);
-      const r = await fetch(l.address + "/status", { redirect: "manual", signal: ctl.signal, headers: { "User-Agent": "VoyOMSI-serverlist/1" } });
-      clearTimeout(timer);
-      if (r.status !== 200) throw new Error("the status page answered " + r.status);
-      const text = (await r.text()).slice(0, 65536);
+      let text;
+      try {
+        const r = await fetch(l.address + "/status", { redirect: "manual", signal: ctl.signal, headers: { "User-Agent": "VoyOMSI-serverlist/1" } });
+        if (r.status !== 200) { r.body?.cancel(); throw new Error("the status page answered " + r.status); }
+        text = await boundedText(r, MAX_STATUS);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (text === null) throw new Error("the status page is too long");
       if (statusProves(JSON.parse(text), l.challenge, l.name)) { l.verified = true; l.verifiedAt = now; l.error = ""; return; }
       l.verified = false;
       l.error = "the status page did not show the list's challenge (is public_server = 1 and the server running with it?)";
@@ -104,14 +144,23 @@ export class List extends DurableObject {
     l.beat = now;
     const p = Number(body.players);
     if (Number.isFinite(p)) l.players = Math.max(0, Math.min(l.max_players || 1000, Math.trunc(p)));
+    if (body.map !== undefined) {
+      const m = cleanText(body.map ?? "", 120);
+      if (m !== null) l.map = m;
+    }
     if (!l.verified && now - l.lastTry > 15000) await this.verify(l, now);
     else if (l.verified && now - l.verifiedAt > REVERIFY_MS) await this.verify(l, now);
+    // (the check fetches the server's page, and other requests run meanwhile: one that took
+    // the listing away - an unlist, a register of the same address - must not see it written
+    // back from this stale copy)
+    if (this.listings.get(l.id) !== l) return { status: 404, body: { error: "unknown listing" } };
+    await this.listings.save(l);
     return { status: 200, body: l.verified ? { verified: true } : { verified: false, error: l.error } };
   }
 
   async unlist(body) {
     const l = this.listings.get(String(body.id));
-    if (l && l.tokenHash === await sha256(String(body.token))) this.listings.delete(l.id);
+    if (l && l.tokenHash === await sha256(String(body.token))) await this.listings.delete(l.id);
     return { status: 204 };
   }
 

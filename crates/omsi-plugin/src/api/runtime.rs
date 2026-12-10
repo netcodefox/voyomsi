@@ -3,9 +3,9 @@
 //! what changed between two frames, the messages between plugins and each plugin's
 //! errors. A binding ([`Binding`]) only has to call the plugin's functions back.
 
-use super::{events, Ctx, Perm, Value};
-use crate::ui::SharedUi;
+use super::{Ctx, Perm, Value, events};
 use crate::PluginIo;
+use crate::ui::SharedUi;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -51,7 +51,10 @@ pub struct CallError {
 
 impl CallError {
     pub fn new(msg: impl Into<String>) -> CallError {
-        CallError { msg: msg.into(), fatal: false }
+        CallError {
+            msg: msg.into(),
+            fatal: false,
+        }
     }
 }
 
@@ -77,11 +80,23 @@ pub struct Mail {
 #[derive(Default)]
 pub struct Hub {
     pub ui: SharedUi,
+    pub process_grants: std::sync::Arc<super::process::ProcessGrants>,
+    pub process_permissions: Option<std::sync::Arc<super::process::ProcessPermissions>>,
+    /// Who may have full access (`crate::native`).
+    pub full_access: std::sync::Arc<crate::native::FullAccess>,
+    /// The cables the plugins lay in the world (`omsi.cable`), for the game to draw.
+    pub cables: RefCell<super::cables::Cables>,
+    /// The meshes the plugins make in the world (`omsi.mesh`), for the game to draw.
+    pub meshes: RefCell<super::meshes::Meshes>,
+    /// The plugins' lights and textures (`omsi.light`, `omsi.texture`).
+    pub visuals: RefCell<super::visuals::Visuals>,
     pub mail: RefCell<Vec<Mail>>,
     /// The loaded plugins' names, in load order.
     pub names: RefCell<Vec<String>>,
     /// Events for one plugin (by name) in its next frame: (plugin, event, arguments).
     pub direct: RefCell<Vec<(String, &'static str, Vec<Value>)>>,
+    /// What became of each plugin, for the launcher (`crate::status`).
+    pub status: RefCell<crate::status::Status>,
 }
 
 pub type SharedHub = Rc<Hub>;
@@ -95,7 +110,11 @@ pub fn emit_now(ctx: &mut Ctx<'_>, event: &str, args: Vec<Value>) {
 
 impl Hub {
     pub fn with_ui(ui: SharedUi) -> SharedHub {
-        Rc::new(Hub { ui, ..Default::default() })
+        Rc::new(Hub {
+            ui,
+            process_grants: std::sync::Arc::new(super::process::ProcessGrants::from_env()),
+            ..Default::default()
+        })
     }
 
     /// The messages waiting for plugin `name` (taken out).
@@ -104,7 +123,11 @@ impl Hub {
         if all.is_empty() {
             return Vec::new();
         }
-        let (mine, rest): (Vec<Mail>, Vec<Mail>) = std::mem::take(&mut *all).into_iter().partition(|m| m.to.as_deref().is_some_and(|to| to.eq_ignore_ascii_case(name)));
+        let (mine, rest): (Vec<Mail>, Vec<Mail>) =
+            std::mem::take(&mut *all).into_iter().partition(|m| {
+                m.to.as_deref()
+                    .is_some_and(|to| to.eq_ignore_ascii_case(name))
+            });
         *all = rest;
         mine
     }
@@ -114,7 +137,16 @@ impl Hub {
         let mut all = self.mail.borrow_mut();
         let copies: Vec<Mail> = match &m.to {
             Some(_) => vec![m],
-            None => self.names.borrow().iter().filter(|n| !n.eq_ignore_ascii_case(&m.from)).map(|n| Mail { to: Some(n.clone()), ..m.clone() }).collect(),
+            None => self
+                .names
+                .borrow()
+                .iter()
+                .filter(|n| !n.eq_ignore_ascii_case(&m.from))
+                .map(|n| Mail {
+                    to: Some(n.clone()),
+                    ..m.clone()
+                })
+                .collect(),
         };
         for c in copies {
             if all.len() >= MAX_MAIL {
@@ -183,8 +215,20 @@ pub struct PluginState {
     pub tag: String,
     /// Its mark on its panels and sounds.
     pub owner: u64,
-    /// The permissions it declared; None: all (a plain `.lua` file, as ever).
+    /// The permissions it declared; native processes also need a host grant.
     pub perms: Option<HashSet<Perm>>,
+    pub(crate) process_allowed: bool,
+    /// It asked for full access and the player gave it (see `crate::native`): no sandbox, no
+    /// time or memory limits, the `Native` functions.
+    pub native: bool,
+    /// Its full access: what it asked and what the player said (None: it can never have it,
+    /// as a vehicle's or a scenery object's script).
+    pub consent: Option<crate::native::Consent>,
+    /// Its sockets, HTTP requests and commands (`net.*`, `http.*`, `system.*`).
+    pub native_io: super::fns::native::NativeIo,
+    pub(crate) process_entry: Option<PathBuf>,
+    /// The read-only WebSocket feeds it listens to (`omsi.ws`, #3098).
+    pub feeds: crate::ws::Feeds,
     /// Where its own files are (`plugin.read`, images, sounds): None for none.
     pub folder: Option<PathBuf>,
     /// Its data folder (`storage`, `files`), made when first written.
@@ -213,16 +257,34 @@ pub struct PluginState {
     pub settings: super::fns::plugin::Settings,
     /// Sounds it started (stopped when it stops).
     pub voices: Vec<u64>,
+    pub processes: super::process::Processes,
+    /// It left the IBIS to the driver (`duty.set_auto_ibis(false)`): its hold on the IBIS is
+    /// let go once the plugin goes ([`PluginState::give_back`]), other plugins' holds stay.
+    pub ibis_held: bool,
 }
 
 impl PluginState {
-    pub fn new(name: &str, label: &'static str, tag: &str, owner: u64, hub: SharedHub, folder: Option<PathBuf>, data_dir: PathBuf) -> PluginState {
+    pub fn new(
+        name: &str,
+        label: &'static str,
+        tag: &str,
+        owner: u64,
+        hub: SharedHub,
+        folder: Option<PathBuf>,
+        data_dir: PathBuf,
+    ) -> PluginState {
         PluginState {
             name: name.to_string(),
             label,
             tag: format!("[{tag} {name}]"),
             owner,
             perms: None,
+            process_allowed: false,
+            native: false,
+            consent: None,
+            native_io: Default::default(),
+            process_entry: None,
+            feeds: Default::default(),
             folder,
             data_dir,
             hub,
@@ -242,11 +304,15 @@ impl PluginState {
             sender: Default::default(),
             settings: Default::default(),
             voices: Vec::new(),
+            processes: Default::default(),
+            ibis_held: false,
         }
     }
 
     pub fn allows(&self, p: Perm) -> bool {
-        self.perms.as_ref().is_none_or(|s| s.contains(&p))
+        (p != Perm::Process || self.process_allowed)
+            && (p != Perm::Native || self.native)
+            && self.perms.as_ref().is_none_or(|s| s.contains(&p))
     }
 
     pub fn ui(&self) -> std::cell::RefMut<'_, crate::ui::UiState> {
@@ -261,7 +327,17 @@ impl PluginState {
 
     /// Whether the plugin has a handler for `event` through `on`.
     pub fn listens(&self, event: &str) -> bool {
-        self.handlers.get(event).is_some_and(|l| !l.is_empty())
+        let has = |e: &str| self.handlers.get(e).is_some_and(|l| !l.is_empty());
+        has(event) || has("*")
+    }
+
+    /// What the plugin changed in the game that lasts beyond its own calls, given back as it
+    /// goes (stopped, failed or switched off): its own hold on the IBIS (the game types it
+    /// again once no other plugin holds it).
+    pub fn give_back(&mut self, io: &mut dyn PluginIo) {
+        if std::mem::take(&mut self.ibis_held) {
+            io.duty_set_auto_ibis(self.owner, true);
+        }
     }
 
     /// A failed call: logged, shown, counted; switched off at `MAX_ERRORS` or when it ran
@@ -269,17 +345,44 @@ impl PluginState {
     pub fn record_error(&mut self, io: &mut dyn PluginIo, e: &CallError) {
         self.errors += 1;
         log::warn!("{} {}", self.tag, e.msg);
-        io.message(&format!("{} {}: {}", self.label, self.name, e.msg.lines().next().unwrap_or("")), 8.0);
+        let why = e.msg.lines().next().unwrap_or("");
+        let text = match (self.label, e.fatal) {
+            ("WASM plugin", true) => format!(
+                "WASM plugin {} ran longer than {CALL_BUDGET_MS} ms and was stopped",
+                self.name
+            ),
+            (_, true) => format!(
+                "Lua plugin {} ran longer than {CALL_BUDGET_MS} ms and was stopped",
+                self.name
+            ),
+            ("WASM plugin", false) => format!("WASM plugin {} failed: {why}", self.name),
+            (_, false) => format!("Lua plugin {} failed: {why}", self.name),
+        };
+        io.message(&text, 8.0);
         if e.fatal {
-            log::warn!("{} ran longer than {CALL_BUDGET_MS} ms in one call: switched off until it changes or the game restarts", self.tag);
+            log::warn!(
+                "{} ran longer than {CALL_BUDGET_MS} ms in one call: switched off until it changes or the game restarts",
+                self.tag
+            );
             self.disabled = true;
         } else if self.errors >= MAX_ERRORS {
-            log::warn!("{} {MAX_ERRORS} errors: switched off until it changes or the game restarts", self.tag);
+            log::warn!(
+                "{} {MAX_ERRORS} errors: switched off until it changes or the game restarts",
+                self.tag
+            );
             self.disabled = true;
         }
         if self.disabled {
+            if let Some(entry) = &self.process_entry {
+                self.hub.status.borrow_mut().switched_off(entry, why);
+            }
+            self.processes.stop_all();
             // (its buttons would answer nothing any more)
             self.hub.ui.borrow_mut().remove_owner(self.owner);
+            self.give_back(io);
+            self.hub.cables.borrow_mut().remove_owner(self.owner);
+            self.hub.meshes.borrow_mut().remove_owner(self.owner);
+            self.hub.visuals.borrow_mut().remove_owner(self.owner);
         }
     }
 }
@@ -287,7 +390,11 @@ impl PluginState {
 // --- what the API's `on`, `after`, `watch`... do -----------------------------------------
 
 pub fn on(ctx: &mut Ctx<'_>, event: &str, cb: u64) {
-    ctx.state().handlers.entry(event.to_string()).or_default().push(cb);
+    ctx.state()
+        .handlers
+        .entry(event.to_string())
+        .or_default()
+        .push(cb);
     ctx.retain(cb);
 }
 
@@ -307,7 +414,14 @@ pub fn after(ctx: &mut Ctx<'_>, seconds: f64, every: bool, cb: u64) -> u64 {
     let s = ctx.state();
     let id = s.id();
     let at = s.clock + seconds;
-    s.timers.insert(id, Timer { at, every: every.then_some(seconds), cb });
+    s.timers.insert(
+        id,
+        Timer {
+            at,
+            every: every.then_some(seconds),
+            cb,
+        },
+    );
     ctx.retain(cb);
     id
 }
@@ -315,7 +429,15 @@ pub fn after(ctx: &mut Ctx<'_>, seconds: f64, every: bool, cb: u64) -> u64 {
 pub fn watch(ctx: &mut Ctx<'_>, kind: WatchKind, name: String, cb: u64) -> u64 {
     let s = ctx.state();
     let id = s.id();
-    s.watches.insert(id, Watch { kind, name, cb, last: Value::Nil });
+    s.watches.insert(
+        id,
+        Watch {
+            kind,
+            name,
+            cb,
+            last: Value::Nil,
+        },
+    );
     ctx.retain(cb);
     id
 }
@@ -332,7 +454,12 @@ pub fn hotkey(ctx: &mut Ctx<'_>, key: Hotkey) -> u64 {
 /// Stop a timer, a watch or a hotkey; false when there was none of that id.
 pub fn cancel(ctx: &mut Ctx<'_>, id: u64) -> bool {
     let s = ctx.state();
-    let cb = s.timers.remove(&id).map(|t| t.cb).or_else(|| s.watches.remove(&id).map(|w| w.cb)).or_else(|| s.hotkeys.remove(&id).map(|h| h.cb));
+    let cb = s
+        .timers
+        .remove(&id)
+        .map(|t| t.cb)
+        .or_else(|| s.watches.remove(&id).map(|w| w.cb))
+        .or_else(|| s.hotkeys.remove(&id).map(|h| h.cb));
     match cb {
         Some(cb) => {
             ctx.release(cb);
@@ -345,9 +472,31 @@ pub fn cancel(ctx: &mut Ctx<'_>, id: u64) -> bool {
 /// Run every handler of `event` in the order they were added, then the language's own
 /// (`on_<event>`); the first that fails stops the rest and is the error.
 pub fn dispatch(ctx: &mut Ctx<'_>, event: &str, args: Vec<Value>) -> Result<(), CallError> {
-    if let Some(list) = ctx.state().handlers.get(event).filter(|l| !l.is_empty()).cloned() {
+    if let Some(list) = ctx
+        .state()
+        .handlers
+        .get(event)
+        .filter(|l| !l.is_empty())
+        .cloned()
+    {
         for cb in list {
             ctx.invoke(cb, args.clone())?;
+        }
+    }
+    // (`on("*", fn)`: every event, its name first)
+    if event != "*"
+        && let Some(list) = ctx
+            .state()
+            .handlers
+            .get("*")
+            .filter(|l| !l.is_empty())
+            .cloned()
+    {
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(Value::Str(event.to_string()));
+        all.extend(args.iter().cloned());
+        for cb in list {
+            ctx.invoke(cb, all.clone())?;
         }
     }
     ctx.global(event, &args)?;
@@ -397,7 +546,11 @@ fn unit(ctx: &mut Ctx<'_>, f: impl FnOnce(&mut Ctx<'_>) -> Result<(), CallError>
 /// game's events, the messages of other plugins, the panels' focus, clicks and changes,
 /// then timers, watches, keys, the events worked out from what changed, and `frame`.
 pub fn frame(ctx: &mut Ctx<'_>) {
+    ctx.state().processes.poll();
     if ctx.state().disabled {
+        return;
+    }
+    if !super::fns::native::deliver(ctx) {
         return;
     }
     let now = {
@@ -422,7 +575,13 @@ pub fn frame(ctx: &mut Ctx<'_>) {
         }
     }
     for a in ctx.io().ticket_asks() {
-        if !unit(ctx, |c| dispatch(c, "passenger_ticket", vec![super::fns::traffic::ticket_ask(a)])) {
+        if !unit(ctx, |c| {
+            dispatch(
+                c,
+                "passenger_ticket",
+                vec![super::fns::traffic::ticket_ask(a)],
+            )
+        }) {
             return;
         }
     }
@@ -430,7 +589,11 @@ pub fn frame(ctx: &mut Ctx<'_>) {
     let direct: Vec<(&'static str, Vec<Value>)> = {
         let hub = ctx.state().hub.clone();
         let mut all = hub.direct.borrow_mut();
-        let mine = all.iter().filter(|d| d.0.eq_ignore_ascii_case(&name)).map(|d| (d.1, d.2.clone())).collect();
+        let mine = all
+            .iter()
+            .filter(|d| d.0.eq_ignore_ascii_case(&name))
+            .map(|d| (d.1, d.2.clone()))
+            .collect();
         all.retain(|d| !d.0.eq_ignore_ascii_case(&name));
         mine
     };
@@ -441,7 +604,13 @@ pub fn frame(ctx: &mut Ctx<'_>) {
     }
     let mail = ctx.state().hub.take_mail(&name);
     for m in mail {
-        if !unit(ctx, |c| dispatch(c, "message", vec![Value::Str(m.from), Value::Str(m.topic), m.data])) {
+        if !unit(ctx, |c| {
+            dispatch(
+                c,
+                "message",
+                vec![Value::Str(m.from), Value::Str(m.topic), m.data],
+            )
+        }) {
             return;
         }
     }
@@ -461,7 +630,13 @@ pub fn frame(ctx: &mut Ctx<'_>) {
             super::fns::plugin::settings_click(ctx, c.element.as_deref());
             continue;
         }
-        if !unit(ctx, |x| dispatch(x, "ui_click", vec![Value::Str(c.panel), Value::opt(c.element)])) {
+        if !unit(ctx, |x| {
+            dispatch(
+                x,
+                "ui_click",
+                vec![Value::Str(c.panel), Value::opt(c.element)],
+            )
+        }) {
             return;
         }
     }
@@ -475,12 +650,20 @@ pub fn frame(ctx: &mut Ctx<'_>) {
     let changes = ctx.state().ui().take_changes(owner);
     for c in changes {
         if c.panel == super::fns::plugin::SETTINGS_PANEL {
-            if !unit(ctx, |x| super::fns::plugin::setting_changed(x, &c.element, c.value)) {
+            if !unit(ctx, |x| {
+                super::fns::plugin::setting_changed(x, &c.element, c.value)
+            }) {
                 return;
             }
             continue;
         }
-        if !unit(ctx, |x| dispatch(x, "ui_change", vec![Value::Str(c.panel), Value::Str(c.element), c.value])) {
+        if !unit(ctx, |x| {
+            dispatch(
+                x,
+                "ui_change",
+                vec![Value::Str(c.panel), Value::Str(c.element), c.value],
+            )
+        }) {
             return;
         }
     }
@@ -496,9 +679,17 @@ fn tick(ctx: &mut Ctx<'_>, dt: f64) -> Result<(), CallError> {
         s.clock
     };
     // timers due, in id order (a timer may add or cancel others)
-    let due: Vec<u64> = ctx.state().timers.iter().filter(|(_, t)| t.at <= clock).map(|(id, _)| *id).collect();
+    let due: Vec<u64> = ctx
+        .state()
+        .timers
+        .iter()
+        .filter(|(_, t)| t.at <= clock)
+        .map(|(id, _)| *id)
+        .collect();
     for id in due {
-        let Some(t) = ctx.state().timers.get_mut(&id) else { continue };
+        let Some(t) = ctx.state().timers.get_mut(&id) else {
+            continue;
+        };
         let cb = t.cb;
         let once = match t.every {
             Some(every) => {
@@ -523,9 +714,18 @@ fn tick(ctx: &mut Ctx<'_>, dt: f64) -> Result<(), CallError> {
     if !ctx.state().watches.is_empty() {
         let ids: Vec<u64> = ctx.state().watches.keys().copied().collect();
         for id in ids {
-            let Some((kind, name)) = ctx.state().watches.get(&id).map(|w| (w.kind, w.name.clone())) else { continue };
+            let Some((kind, name)) = ctx
+                .state()
+                .watches
+                .get(&id)
+                .map(|w| (w.kind, w.name.clone()))
+            else {
+                continue;
+            };
             let v = read_watch(ctx, kind, &name);
-            let Some(w) = ctx.state().watches.get_mut(&id) else { continue };
+            let Some(w) = ctx.state().watches.get_mut(&id) else {
+                continue;
+            };
             if !same(&v, &w.last) {
                 let old = std::mem::replace(&mut w.last, v.clone());
                 let cb = w.cb;
@@ -536,12 +736,19 @@ fn tick(ctx: &mut Ctx<'_>, dt: f64) -> Result<(), CallError> {
         }
     }
     // the keys pressed since the last frame
-    let keys = ctx.io().keys();
-    for (k, down) in keys {
-        if down && !ctx.state().hotkeys.is_empty() {
-            hotkeys(ctx, &k)?;
+    let keys = ctx.io().key_events();
+    for e in keys {
+        if e.down && !ctx.state().hotkeys.is_empty() {
+            hotkeys(ctx, &e.key, (e.ctrl, e.shift, e.alt))?;
         }
-        dispatch(ctx, "key", vec![Value::Str(k), Value::Bool(down)])?;
+        // (#2536) the combination the key made with the modifiers held, so that a plugin need
+        // not read every modifier's own state to know what the player pressed
+        let combo = crate::api::fns::media::combo(e.ctrl, e.shift, e.alt, &e.key);
+        dispatch(
+            ctx,
+            "key",
+            vec![Value::Str(e.key), Value::Bool(e.down), Value::Str(combo)],
+        )?;
     }
     info_events(ctx)?;
     events::probe(ctx)?;
@@ -559,21 +766,36 @@ fn same(a: &Value, b: &Value) -> bool {
 fn read_watch(ctx: &mut Ctx<'_>, kind: WatchKind, name: &str) -> Value {
     let io = ctx.io();
     match kind {
-        WatchKind::Var => Value::opt(if io.has_vehicle() { io.var(name).map(|v| v as f64) } else { None }),
-        WatchKind::Str => Value::opt(if io.has_vehicle() { io.string(name) } else { None }),
+        WatchKind::Var => Value::opt(if io.has_vehicle() {
+            io.var(name).map(|v| v as f64)
+        } else {
+            None
+        }),
+        WatchKind::Str => Value::opt(if io.has_vehicle() {
+            io.string(name)
+        } else {
+            None
+        }),
         WatchKind::Sys => Value::opt(io.system(name).map(|v| v as f64)),
         WatchKind::Info => io.info_value(name).map_or(Value::Nil, Value::from),
     }
 }
 
 /// `input.hotkey`: the combinations that key `k` completes.
-fn hotkeys(ctx: &mut Ctx<'_>, k: &str) -> Result<(), CallError> {
-    let held = |io: &mut dyn PluginIo, a: &str, b: &str| io.key_held(a) || io.key_held(b);
-    let (ctrl, shift, alt) = {
-        let io = ctx.io();
-        (held(io, "ControlLeft", "ControlRight"), held(io, "ShiftLeft", "ShiftRight"), held(io, "AltLeft", "AltRight"))
-    };
-    let hits: Vec<u64> = ctx.state().hotkeys.values().filter(|h| h.key.eq_ignore_ascii_case(k) && h.ctrl == ctrl && h.shift == shift && h.alt == alt).map(|h| h.cb).collect();
+fn hotkeys(
+    ctx: &mut Ctx<'_>,
+    k: &str,
+    (ctrl, shift, alt): (bool, bool, bool),
+) -> Result<(), CallError> {
+    let hits: Vec<u64> = ctx
+        .state()
+        .hotkeys
+        .values()
+        .filter(|h| {
+            h.key.eq_ignore_ascii_case(k) && h.ctrl == ctrl && h.shift == shift && h.alt == alt
+        })
+        .map(|h| h.cb)
+        .collect();
     for cb in hits {
         ctx.invoke(cb, vec![Value::Str(k.to_string())])?;
     }
@@ -588,19 +810,31 @@ fn info_events(ctx: &mut Ctx<'_>) -> Result<(), CallError> {
     }
     let now = ctx.io().info();
     let last = std::mem::take(&mut ctx.state().last_info);
-    let get = |l: &[(&'static str, crate::InfoValue)], k: &str| -> Value { l.iter().find(|(key, _)| *key == k).map_or(Value::Nil, |(_, v)| v.clone().into()) };
+    let get = |l: &[(&'static str, crate::InfoValue)], k: &str| -> Value {
+        l.iter()
+            .find(|(key, _)| *key == k)
+            .map_or(Value::Nil, |(_, v)| v.clone().into())
+    };
     let text = |v: Value| -> String { v.to_text().unwrap_or_default() };
     let (stop, stop_old) = (get(&now, "next_stop"), get(&last, "next_stop"));
     // (also to a stop of the same name: the two sides of a road often share one)
     let r = (|| {
-        if !stop.is_nil() && (!same(&stop, &stop_old) || !same(&get(&now, "next_stop_number"), &get(&last, "next_stop_number"))) {
+        if !stop.is_nil()
+            && (!same(&stop, &stop_old)
+                || !same(
+                    &get(&now, "next_stop_number"),
+                    &get(&last, "next_stop_number"),
+                ))
+        {
             dispatch(ctx, "next_stop", vec![stop.clone(), stop_old.clone()])?;
         }
         let (view, view_old) = (get(&now, "view"), get(&last, "view"));
         if !same(&view, &view_old) {
             dispatch(ctx, "view", vec![view, view_old])?;
         }
-        let duty = |l: &[(&'static str, crate::InfoValue)]| format!("{}/{}", text(get(l, "line")), text(get(l, "tour")));
+        let duty = |l: &[(&'static str, crate::InfoValue)]| {
+            format!("{}/{}", text(get(l, "line")), text(get(l, "tour")))
+        };
         if duty(&now) != duty(&last) {
             dispatch(ctx, "duty", vec![get(&now, "line"), get(&now, "tour")])?;
         }
@@ -623,6 +857,8 @@ pub fn stop(ctx: &mut Ctx<'_>) {
 /// What goes when a plugin goes, whether it stopped or failed to start: its storage is
 /// written, its sounds stop, its panels go and it leaves the list of plugins.
 pub fn finish(ctx: &mut Ctx<'_>) {
+    ctx.state().processes.stop_all();
+    ctx.state().native_io.close_all();
     super::fns::storage::flush(ctx.state());
     let voices = std::mem::take(&mut ctx.state().voices);
     for v in voices {
@@ -630,6 +866,11 @@ pub fn finish(ctx: &mut Ctx<'_>) {
     }
     let owner = ctx.state().owner;
     ctx.state().ui().remove_owner(owner);
+    let (io, s) = ctx.both();
+    s.give_back(io);
+    ctx.state().hub.cables.borrow_mut().remove_owner(owner);
+    ctx.state().hub.meshes.borrow_mut().remove_owner(owner);
+    ctx.state().hub.visuals.borrow_mut().remove_owner(owner);
     let name = ctx_name(ctx);
     ctx.state().hub.names.borrow_mut().retain(|n| *n != name);
 }

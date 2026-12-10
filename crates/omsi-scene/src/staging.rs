@@ -42,6 +42,9 @@ pub struct ObjectType {
     pub deform: Option<MeshData>,
     /// `[collision_mesh]`: what vehicles actually hit (often much plainer than the model).
     pub collision: Option<MeshData>,
+    /// Materials of `[collision_mesh]`, in its own order: a meshless `[surface]` object
+    /// drives on this mesh, so its texture's roughness still reaches the wheels.
+    pub collision_materials: Vec<omsi_o3d::Material>,
     /// A plain object that is only paint at its foot ([`paint_at_foot`]).
     pub paint: bool,
     /// What of the type stops the outside camera (decided on first use).
@@ -75,7 +78,11 @@ impl World {
         let chrono_dirs = self.chrono_dirs();
         let mut g = self.parklist.lock();
         if !g.contains_key(&index) {
-            let filename = if index == 0 { "parklist_p.txt".to_string() } else { format!("parklist_p_{index}.txt") };
+            let filename = if index == 0 {
+                "parklist_p.txt".to_string()
+            } else {
+                format!("parklist_p_{index}.txt")
+            };
             let text = parklist_file(&self.map_dir, &chrono_dirs, &filename)
                 .and_then(|p| omsi_cfg::vfs::read(&p).ok())
                 .map(|b| omsi_cfg::decode_text(&b))
@@ -106,8 +113,20 @@ impl World {
             }
             let end = ((first + count) as usize).min(data.indices.len());
             for tri in data.indices[(first as usize).min(end)..end].chunks_exact(3) {
-                let (Some(&a), Some(&b), Some(&c)) = (data.positions.get(tri[0] as usize), data.positions.get(tri[1] as usize), data.positions.get(tri[2] as usize)) else { continue };
-                let (Some(&ua), Some(&ub), Some(&uc)) = (data.uvs.get(tri[0] as usize), data.uvs.get(tri[1] as usize), data.uvs.get(tri[2] as usize)) else { continue };
+                let (Some(&a), Some(&b), Some(&c)) = (
+                    data.positions.get(tri[0] as usize),
+                    data.positions.get(tri[1] as usize),
+                    data.positions.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                let (Some(&ua), Some(&ub), Some(&uc)) = (
+                    data.uvs.get(tri[0] as usize),
+                    data.uvs.get(tri[1] as usize),
+                    data.uvs.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
                 for uv in [ua, ub, uc] {
                     umin = umin.min(uv.x);
                     umax = umax.max(uv.x);
@@ -152,7 +171,15 @@ impl World {
         if g.len() <= i {
             g.resize(i + 1, None);
         }
-        g[i] = larger_glass(g[i], MirrorGlass { centre: centre / vertices.max(1.0), du, dv, uv_area });
+        g[i] = larger_glass(
+            g[i],
+            MirrorGlass {
+                centre: centre / vertices.max(1.0),
+                du,
+                dv,
+                uv_area,
+            },
+        );
     }
 
     /// Render texture of mirror `i` (created on first use, as large as the `mirror_size`
@@ -190,6 +217,30 @@ pub(super) fn larger_glass(old: Option<MirrorGlass>, new: MirrorGlass) -> Option
     Some(old.filter(|o| o.uv_area >= new.uv_area).unwrap_or(new))
 }
 
+#[cfg(test)]
+mod own_mirror_tests {
+    /// Every car's mirrors show its own cameras, a number past them stays the train's.
+    #[test]
+    fn a_cars_mirror_is_its_own_camera_in_the_trains_numbering() {
+        assert_eq!(super::own_mirror(0, 0, 2), 0, "the head car");
+        assert_eq!(
+            super::own_mirror(1, 2, 2),
+            3,
+            "the second car's second mirror"
+        );
+        assert_eq!(
+            super::own_mirror(5, 2, 2),
+            5,
+            "a screen showing another car's camera"
+        );
+        assert_eq!(
+            super::own_mirror(0, 2, 0),
+            0,
+            "a car with no camera of its own"
+        );
+    }
+}
+
 /// `reflexionN.bmp`: the texture drawn by reflection camera N of the vehicle.
 pub(super) fn mirror_index(name: &str) -> Option<usize> {
     let n = name.trim().to_ascii_lowercase();
@@ -198,11 +249,21 @@ pub(super) fn mirror_index(name: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
+/// The train's mirror picture a car's `reflexionN.bmp` shows. The train numbers its cameras
+/// on from car to car (`render_mirrors`); a number past the car's own is a screen showing
+/// another car's camera.
+pub(super) fn own_mirror(n: usize, base: usize, own: usize) -> usize {
+    if n < own { base + n } else { n }
+}
+
 /// A light map that is white all over (the LED panels' `vmatrix_leer_led_LM.png`, one white
 /// pixel): the surface is all its own light. A flipdot panel carries the same `\S:n` mask,
 /// but its light map is a picture of the lamps over it (`vmatrix_leer_LM.bmp`).
 pub(super) fn is_white_lightmap(rgba: &[u8]) -> bool {
-    !rgba.is_empty() && rgba.chunks_exact(4).all(|p| p[0] >= 242 && p[1] >= 242 && p[2] >= 242)
+    !rgba.is_empty()
+        && rgba
+            .chunks_exact(4)
+            .all(|p| p[0] >= 242 && p[1] >= 242 && p[2] >= 242)
 }
 
 /// A texel is solid from here on (0.90 of full): the parked Hong Kong buses' paint is
@@ -235,7 +296,10 @@ pub(super) enum BlendFade {
 /// come straight over it and eat its picture (the parked Hong Kong buses). Alpha-tested, the
 /// solid part of the object writes depth and the cut-away part is discarded, which is the
 /// picture Omsi.exe shows.
-pub(super) fn blend_alpha(alpha: omsi_render::AlphaMode, fade: Option<BlendFade>) -> omsi_render::AlphaMode {
+pub(super) fn blend_alpha(
+    alpha: omsi_render::AlphaMode,
+    fade: Option<BlendFade>,
+) -> omsi_render::AlphaMode {
     use omsi_render::AlphaMode;
     match (alpha, fade) {
         (AlphaMode::Blend, Some(BlendFade::Solid)) => AlphaMode::Opaque,
@@ -253,7 +317,8 @@ pub(super) fn blend_alpha(alpha: omsi_render::AlphaMode, fade: Option<BlendFade>
 /// buses (`Sceneryobjects\M3 Obj\Citybus\5xx.sco` and its kin) showed as a bus with its
 /// picture eaten away by the scenery round it.
 pub(super) fn picture_blend_fade(path: &Path) -> BlendFade {
-    static MEMO: std::sync::OnceLock<Mutex<HashMap<PathBuf, BlendFade>>> = std::sync::OnceLock::new();
+    static MEMO: std::sync::OnceLock<Mutex<HashMap<PathBuf, BlendFade>>> =
+        std::sync::OnceLock::new();
     let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(v) = memo.lock().get(path) {
         return *v;
@@ -298,7 +363,9 @@ pub(super) fn lightmap_is_white(name: &str, dirs: &[&Path]) -> Option<bool> {
     if let Some(w) = cache.lock().get(&path) {
         return Some(*w);
     }
-    let w = omsi_texture::decode_file(&path).ok().map(|i| is_white_lightmap(&i.rgba))?;
+    let w = omsi_texture::decode_file(&path)
+        .ok()
+        .map(|i| is_white_lightmap(&i.rgba))?;
     cache.lock().insert(path, w);
     Some(w)
 }
@@ -402,9 +469,9 @@ pub struct ScriptedObject {
     /// pages themselves are `inst.html_textures`.
     pub htmls: Vec<(usize, TextureId)>,
     /// Per instance, its slots faded by `[alphascale]` variables (`LampSlots::alpha`; empty
-    /// when none is), and the alphas last given.
+    /// when none is), and the alphas and texture offsets last given.
     pub alpha_slots: Vec<LampSlots>,
-    pub alpha_last: Vec<Vec<f32>>,
+    pub alpha_last: Vec<(Vec<f32>, Vec<[f32; 2]>)>,
     pub script_lamps: Vec<ScriptLamp>,
 }
 
@@ -465,57 +532,6 @@ pub struct StopBoards {
     pub departures: std::collections::HashMap<String, Vec<omsi_sim::vehicle_api::Departure>>,
     /// Counts up whenever `departures` was made anew.
     pub departures_gen: u64,
-}
-
-/// The material slots of a lamp's mesh switched by its variables: `[alphascale] var`
-/// fades a slot (a lens shown by its alpha rather than by a `[visible]` mesh, as the
-/// Korean maps' signals do, #826) and `[matl_lightmap] tex var` lights it.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct LampSlots {
-    pub count: usize,
-    pub alpha: Vec<(usize, String)>,
-    pub light: Vec<(usize, String)>,
-}
-
-impl LampSlots {
-    /// The `[alphascale]` and `[matl_lightmap]` variables of a mesh's material slots.
-    pub fn of_mesh(o3d_mats: &[omsi_o3d::Material], overrides: &[MaterialDef], count: usize) -> LampSlots {
-        let mut l = LampSlots { count, ..Default::default() };
-        for o in overrides.iter().filter(|o| !o.item) {
-            let Some(slot) = omsi_sim::vehicle::override_slot(o3d_mats, o) else { continue };
-            if let Some(v) = o.alphascale.as_ref().filter(|v| !v.trim().is_empty()) {
-                l.alpha.push((slot, v.trim().to_string()));
-            }
-            if let Some((_, v)) = &o.lightmap {
-                l.light.push((slot, v.trim().to_string()));
-            }
-        }
-        l
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.alpha.is_empty() && self.light.is_empty()
-    }
-
-    /// The slots' alpha and light-map switch from the lamp's variables (`value`: `None`
-    /// for a variable the lamp does not have). Alpha: the variable's value, a slot without
-    /// one opaque as authored. Light map: on from 0.5; a variable the lamp does not have
-    /// (or none at all) leaves it on, as Omsi.exe's stage does with an unregistered one.
-    pub fn values(&self, value: &dyn Fn(&str) -> Option<f32>) -> (Vec<f32>, Vec<f32>) {
-        let mut alpha = vec![1.0; self.count.max(1)];
-        let mut light = vec![1.0; self.count.max(1)];
-        for (slot, v) in &self.alpha {
-            if let (Some(a), Some(x)) = (alpha.get_mut(*slot), value(v)) {
-                *a = x.clamp(0.0, 1.0);
-            }
-        }
-        for (slot, v) in &self.light {
-            if let (Some(l), Some(x)) = (light.get_mut(*slot), (!v.is_empty()).then(|| value(v)).flatten()) {
-                *l = if x >= 0.5 { 1.0 } else { 0.0 };
-            }
-        }
-        (alpha, light)
-    }
 }
 
 /// `LightObject::parent` of a signal that names no crossing: no crossing has this id.
@@ -708,6 +724,10 @@ pub(super) fn row_object_key(tx: i32, ty: i32, row: i64, index: usize) -> i64 {
 pub(super) struct StagedSpline {
     /// Positions (relative to the tile origin) and triangles only.
     pub(super) shape: MeshData,
+    /// Solid trough beneath an aligned spline, rather than an open alpha-mask hole.
+    pub(super) terrain_profile: Option<omsi_geometry::SplineTerrainProfile>,
+    /// This spline's own cut outlines (world space), for when its backing is not used.
+    pub(super) hole_rims: Vec<Vec<DVec3>>,
     pub(super) ty: Arc<SplineType>,
     /// World bounds (x0, y0, x1, y1).
     pub(super) bounds: [f64; 4],
@@ -731,6 +751,9 @@ pub(super) struct StagedSpline {
 /// terrain does not - a caster in one plane with what it falls on paints dark patches into
 /// it (the sun shadow's bias is 6 cm). Splines are surfaces and cast nothing otherwise.
 pub(super) const SPLINE_SHADOW_CLEARANCE: f32 = 0.75;
+/// A spline whose profiles rise this far (m) is a structure (a tunnel, a wall) and casts its
+/// shadow wherever it lies.
+pub(super) const SPLINE_STRUCTURE_HEIGHT: f32 = 2.0;
 /// A spline whose profiles all hang this far (m) over its line - wires, catenaries, a
 /// canopy - is no ground surface: it neither cuts the terrain nor carries anything.
 pub(super) const SPLINE_OVERHEAD: f32 = 2.0;
@@ -744,11 +767,23 @@ pub(super) const SPLINE_OVERHEAD: f32 = 2.0;
 /// Parkinglot\Parkbox(bus).sco`) lie 5 mm over a road at 10 cm. The roads here are pulled
 /// towards the eye by their depth bias instead, and an object lying that close over one
 /// went under it: a depot's parking bays were all gone (#1009).
-pub(super) fn paint_at_foot(sco: &SceneryObject, meshes: &[(MeshData, Vec<omsi_o3d::Material>, Vec<MaterialDef>)]) -> bool {
-    if sco.render_type.is_ground_layer() || sco.surface || meshes.is_empty() || meshes.iter().any(|(m, _, _)| m.positions.is_empty()) {
+pub(super) fn paint_at_foot(
+    sco: &SceneryObject,
+    meshes: &[(MeshData, Vec<omsi_o3d::Material>, Vec<MaterialDef>)],
+) -> bool {
+    if sco.render_type.is_ground_layer()
+        || sco.surface
+        || meshes.is_empty()
+        || meshes.iter().any(|(m, _, _)| m.positions.is_empty())
+    {
         return false;
     }
-    let (lo, hi) = meshes.iter().flat_map(|(m, _, _)| m.positions.iter()).fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+    let (lo, hi) = meshes
+        .iter()
+        .flat_map(|(m, _, _)| m.positions.iter())
+        .fold((f32::MAX, f32::MIN), |(lo, hi), p| {
+            (lo.min(p.z), hi.max(p.z))
+        });
     lo >= -0.05 && hi <= 0.25 && hi - lo <= 0.05
 }
 
@@ -756,16 +791,18 @@ pub(super) fn spline_paint_slots(def: &omsi_scenery::sli::Spline) -> Vec<usize> 
     // Painted profiles compose after the roads commit depth, like plain-object
     // paint. A stripe can share a spline with asphalt: classifying the whole
     // cross-section left those edge lines in the camera-dependent blend sort.
-    if !def.paths.is_empty() || !def.rail_enh.is_empty() || !def.third_rail.is_empty()
-    {
+    if !def.paths.is_empty() || !def.rail_enh.is_empty() || !def.third_rail.is_empty() {
         return Vec::new();
     }
     // (a blended strip, or a cut-out one - the dashes of a centre line are often an
     // alpha-tested texture - lying on the road itself: not the top of a kerb)
     let painted = |p: &omsi_scenery::sli::SplineProfile| {
         let alpha = def.textures.get(p.texture).map_or(0, |t| t.alpha);
-        if p.points.len() < 2 || !(alpha == 1 || alpha == 2)
-            || p.points.iter().any(|q| !q.x.is_finite() || !q.z.is_finite())
+        if p.points.len() < 2
+            || !(alpha == 1 || alpha == 2)
+            || p.points
+                .iter()
+                .any(|q| !q.x.is_finite() || !q.z.is_finite())
         {
             return false;
         }
@@ -774,13 +811,40 @@ pub(super) fn spline_paint_slots(def: &omsi_scenery::sli::Spline) -> Vec<usize> 
             |(x0, x1, z0, z1), p| (x0.min(p.x), x1.max(p.x), z0.min(p.z), z1.max(p.z)),
         );
         let top = if alpha == 2 { 0.25 } else { 0.05 };
-        x1 > x0 && x1 - x0 <= 0.5 && z0 >= -0.05 && z1 <= top && z1 - z0 <= 0.05
+        if !(x1 > x0 && x1 - x0 <= 0.5 && z1 - z0 <= 0.05) {
+            return false;
+        }
+        // On the road: just over the spline's line, or just over its own driving surface - a
+        // `[heightprofile]` under the whole strip. Road-hog123's British markings lie 5 mm
+        // over the 10 cm surface their splines declare (0.105 over 0.100); measured from the
+        // line alone they were road, not paint, and a `[surface]` junction object laid over
+        // them (pulled further towards the eye than a road) covered them from a few metres
+        // away or from above - London's bus station bays came and went as the camera moved
+        // (#2853). A kerb top with no surface declared under it stays what it was.
+        let lies_on = |h0: f32, h1: f32| z0 >= h0.min(h1) - 0.05 && z1 <= h0.max(h1) + top;
+        lies_on(0.0, 0.0)
+            || def.height_profiles.iter().any(|h| {
+                let (hx0, hx1) = (h.x0.min(h.x1), h.x0.max(h.x1));
+                if !(hx1 > hx0 && hx0 <= x0 && x1 <= hx1) {
+                    return false;
+                }
+                // the surface's height across the strip
+                let at = |x: f32| {
+                    let t = (x - h.x0) / (h.x1 - h.x0);
+                    h.z0 + (h.z1 - h.z0) * t
+                };
+                lies_on(at(x0), at(x1))
+            })
     };
     let mut slots = Vec::new();
     for p in &def.profiles {
         // Never move asphalt that happens to use the stripe's material too.
         if !slots.contains(&p.texture)
-            && def.profiles.iter().filter(|q| q.texture == p.texture).all(&painted)
+            && def
+                .profiles
+                .iter()
+                .filter(|q| q.texture == p.texture)
+                .all(&painted)
         {
             slots.push(p.texture);
         }
@@ -797,25 +861,43 @@ pub(super) fn spline_render_phase(def: &omsi_scenery::sli::Spline) -> RenderPhas
     }
 }
 
-pub(super) fn split_spline_paint(src: &MeshData, def: &omsi_scenery::sli::Spline) -> (MeshData, MeshData) {
+pub(super) fn split_spline_paint(
+    src: &MeshData,
+    def: &omsi_scenery::sli::Spline,
+) -> (MeshData, MeshData) {
     let slots = spline_paint_slots(def);
-    if slots.is_empty() { return (src.clone(), MeshData::default()); }
+    if slots.is_empty() {
+        return (src.clone(), MeshData::default());
+    }
     let part = |paint| {
-        let mut out = MeshData { one_sided: src.one_sided, ..Default::default() };
+        let mut out = MeshData {
+            one_sided: src.one_sided,
+            ..Default::default()
+        };
         let mut vertices = HashMap::new();
         for &(start, count, slot) in &src.ranges {
-            if slots.contains(&(slot as usize)) != paint { continue; }
+            if slots.contains(&(slot as usize)) != paint {
+                continue;
+            }
             let first = out.indices.len() as u32;
             for &k in &src.indices[start as usize..(start + count) as usize] {
                 let v = *vertices.entry(k).or_insert_with(|| {
                     out.positions.push(src.positions[k as usize]);
-                    out.normals.push(src.normals.get(k as usize).copied().unwrap_or(glam::Vec3::Z));
-                    out.uvs.push(src.uvs.get(k as usize).copied().unwrap_or(glam::Vec2::ZERO));
+                    out.normals.push(
+                        src.normals
+                            .get(k as usize)
+                            .copied()
+                            .unwrap_or(glam::Vec3::Z),
+                    );
+                    out.uvs
+                        .push(src.uvs.get(k as usize).copied().unwrap_or(glam::Vec2::ZERO));
                     out.positions.len() as u32 - 1
                 });
                 out.indices.push(v);
             }
-            if count > 0 { out.ranges.push((first, count, slot)); }
+            if count > 0 {
+                out.ranges.push((first, count, slot));
+            }
         }
         out
     };
@@ -837,12 +919,20 @@ pub(super) fn scenery_render_phase(kind: omsi_scenery::sco::RenderType) -> Rende
 
 /// Does every profile of the spline hang `SPLINE_OVERHEAD` or more over its line?
 pub(super) fn overhead_only(def: &omsi_scenery::sli::Spline) -> bool {
-    !def.profiles.is_empty() && def.profiles.iter().all(|p| !p.points.is_empty() && p.points.iter().all(|q| q.z >= SPLINE_OVERHEAD))
+    !def.profiles.is_empty()
+        && def
+            .profiles
+            .iter()
+            .all(|p| !p.points.is_empty() && p.points.iter().all(|q| q.z >= SPLINE_OVERHEAD))
 }
 
 /// Where parking list `filename` is read from: the newest of the active chrono folders
 /// that has it, else the map's folder (see `World::parked_car_types`).
-pub(super) fn parklist_file(map_dir: &Path, chrono_dirs: &[PathBuf], filename: &str) -> Option<PathBuf> {
+pub(super) fn parklist_file(
+    map_dir: &Path,
+    chrono_dirs: &[PathBuf],
+    filename: &str,
+) -> Option<PathBuf> {
     chrono_dirs
         .iter()
         .rev()
@@ -856,7 +946,10 @@ pub(super) fn parklist_file(map_dir: &Path, chrono_dirs: &[PathBuf], filename: &
 /// sub_79c8b8 - `StrToInt`, 0 when that fails or there is none). 0 is `parklist_p.txt`,
 /// n is `parklist_p_n.txt`.
 pub(super) fn parklist_index(strings: &[String]) -> usize {
-    strings.first().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0)
+    strings
+        .first()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// A tile read and tessellated, its objects typed but not yet standing on the ground. Kept
@@ -870,8 +963,8 @@ pub struct StagedTile {
     pub(super) base_terrain: Terrain,
     /// `[spline_terrain_align]` splines: (index into `splines`, reach in metres).
     pub(super) align: Vec<(usize, f32)>,
-    /// The hole boundaries in world space, including the profile's authored height.
-    pub(super) hole_rims: Vec<Vec<DVec3>>,
+    /// World-space outlines and their segment counts for the fitting fallback.
+    pub(super) hole_rims: Vec<(Vec<DVec3>, usize)>,
     pub(super) water: Option<[f32; 4]>,
     /// `[variable_terrainlightmap]`: the tile's light map is baked from the lamps around it
     /// (see [`bake_light_map`]), not read from its `.map.LM.bmp`.
@@ -1028,8 +1121,15 @@ pub struct Prepared {
     /// `tile.map.water`: the height of the tile's water surface at its four corners.
     pub(super) water: Option<[f32; 4]>,
     /// Spline meshes are local to the tile origin.
-    /// Spline meshes (local to the tile origin), their type and whether they cast a shadow.
-    pub(super) splines: Vec<(Arc<MeshData>, Arc<SplineType>, bool, DVec3)>,
+    /// Spline meshes (local to the tile origin), their type, whether they cast a shadow,
+    /// their blend sort origin and their depth step (`spline_layers`).
+    pub(super) splines: Vec<(
+        Arc<MeshData>,
+        Arc<SplineType>,
+        bool,
+        DVec3,
+        crate::spline_layers::SplineLayer,
+    )>,
     /// Terrain-mapped spline faces pooled across types within spatial cells.
     pub(super) ground_splines: Vec<Arc<MeshData>>,
     pub(super) objects: Vec<PlacedObject>,
@@ -1136,9 +1236,48 @@ pub(super) struct TexEntry {
     pub(super) texels: u64,
     /// Bytes on the GPU (all levels, as they are now).
     pub(super) bytes: u64,
+    pub(super) full_bytes: u64,
     pub(super) format: omsi_texture::PixelFormat,
     /// Finest mip levels let go while the textures are over their budget.
     pub(super) dropped: u32,
+    pub(super) retry_after: Option<std::time::Instant>,
+    pub(super) squeezed: bool,
+    pub(super) near_restore: bool,
+}
+
+impl TexEntry {
+    pub(super) fn uploaded(id: TextureId, data: &TextureData, scene: &Scene) -> Self {
+        let mut entry = Self {
+            id,
+            alpha: data.has_alpha,
+            users: 1,
+            texels: data.width as u64 * data.height as u64,
+            bytes: 0,
+            full_bytes: data.gpu_bytes(),
+            format: data.format,
+            dropped: 0,
+            retry_after: None,
+            squeezed: false,
+            near_restore: false,
+        };
+        entry.record_upload(data, scene);
+        entry
+    }
+
+    pub(super) fn record_upload(&mut self, source: &TextureData, scene: &Scene) {
+        self.bytes = scene.texture_bytes_of(self.id);
+        self.full_bytes = source.gpu_bytes();
+        self.format = source.format;
+        self.texels = source.width as u64 * source.height as u64;
+        self.near_restore = false;
+        let (w, h) = scene.texture_size_of(self.id).unwrap_or((1, 1));
+        self.dropped = omsi_texture::gpu::mip_count(source.width, source.height)
+            .saturating_sub(omsi_texture::gpu::mip_count(w, h));
+        if self.bytes == 0 {
+            self.dropped = self.dropped.max(1);
+        }
+        self.squeezed &= self.dropped > 0;
+    }
 }
 
 /// An object type on the GPU.
@@ -1150,7 +1289,8 @@ pub(super) struct TypeGpu {
     pub(super) variants: Vec<(usize, usize, MaterialId, MaterialId, String)>,
     /// Dynamic texture overrides, made only for combinations that placed scripts use.
     /// Rows align with LOD 0 meshes and material slots; each entry holds (base, item).
-    pub(super) dynamic_texture_variants: HashMap<Vec<usize>, Arc<Vec<Vec<Option<(MaterialId, MaterialId)>>>>>,
+    pub(super) dynamic_texture_variants:
+        HashMap<Vec<usize>, Arc<Vec<Vec<Option<(MaterialId, MaterialId)>>>>>,
     /// Lower LODs: (min size, max size, meshes).
     pub(super) lods: Vec<(f32, f32, Vec<(MeshId, Vec<MaterialId>)>)>,
     pub(super) materials: Vec<MaterialId>,

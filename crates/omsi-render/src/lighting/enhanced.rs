@@ -13,10 +13,7 @@ use crate::*;
 /// the bus in these views.
 pub(crate) fn debug_view() -> f32 {
     static VIEW: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *VIEW.get_or_init(|| {
-        omsi_cfg::flags::OMSI_DEBUG_ENHANCED.parse()
-            .unwrap_or(0.0)
-    })
+    *VIEW.get_or_init(|| omsi_cfg::flags::OMSI_DEBUG_ENHANCED.parse().unwrap_or(0.0))
 }
 
 /// The metering: the share of the metered difference that is corrected, its target (log2 of
@@ -45,6 +42,66 @@ pub(crate) fn meter_tuning() -> [f32; 6] {
     })
 }
 
+/// The street's scale of the ambient light: how far the sky's occlusion by the houses,
+/// trees and hills reaches (m), how much of the occluded sky it takes away, the bounced
+/// light's gain and the brightest radiance it is taken from (1 = 10 000 cd/m²: the sun on
+/// white plaster is about 2.5). `OMSI_WIDE_AO=reach,strength,gain,max` overrides.
+pub(crate) fn occlusion_tuning(street_light: bool) -> [f32; 4] {
+    if !street_light {
+        return [0.0; 4];
+    }
+    static T: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        let mut t = [WIDE_AO_REACH, WIDE_AO_STRENGTH, BOUNCE_GAIN, BOUNCE_MAX];
+        if let Some(v) = omsi_cfg::flags::OMSI_WIDE_AO.var() {
+            for (k, x) in v.split(',').take(4).enumerate() {
+                if let Ok(x) = x.trim().parse() {
+                    t[k] = x;
+                }
+            }
+        }
+        t
+    })
+}
+/// Whether the AO pass carries the bounced light in this frame: the Enhanced picture with
+/// the AO on, and a gain and a strength to show (it reads the last frame's picture, which
+/// then costs a pass and a texture: no other pipeline pays for it).
+pub(crate) fn bounce_wanted(ao_on: bool, enhanced: bool, street_light: bool) -> bool {
+    let t = occlusion_tuning(street_light);
+    ao_on && enhanced && t[1] > 0.0 && t[2] > 0.0
+}
+
+/// Where a view-space point of this frame was in the last frame's picture (its clip space),
+/// and whether that picture can be read at all: not after a cut (another view, a jump, a
+/// long pause, another size), where it shows unrelated surfaces.
+pub(crate) fn bounce_history(
+    prev: Option<(Mat4, DVec3, (u32, u32), Vec3, Vec3)>,
+    view: Mat4,
+    ro: DVec3,
+    size: (u32, u32),
+    pos: Vec3,
+    forward: Vec3,
+    dt: f32,
+) -> ([[f32; 4]; 4], f32) {
+    let Some((vp, pro, psize, ppos, pfwd)) = prev else {
+        return (Mat4::ZERO.to_cols_array_2d(), 0.0);
+    };
+    let moved = ((pos.as_dvec3() + ro) - (ppos.as_dvec3() + pro)).length();
+    let ok = psize == size && dt < 0.25 && moved < 25.0 && forward.dot(pfwd) > 0.5;
+    if !ok {
+        return (Mat4::ZERO.to_cols_array_2d(), 0.0);
+    }
+    (
+        (vp * Mat4::from_translation((ro - pro).as_vec3()) * view.inverse()).to_cols_array_2d(),
+        1.0,
+    )
+}
+
+pub(crate) const WIDE_AO_REACH: f32 = 18.0;
+pub(crate) const WIDE_AO_STRENGTH: f32 = 0.9;
+pub(crate) const BOUNCE_GAIN: f32 = 0.85;
+pub(crate) const BOUNCE_MAX: f32 = 4.0;
+
 /// The tone curve's contrast about mid grey for a pre-exposure (its natural log): a
 /// camera's by day, falling off through the dusk to a little under none at night, where
 /// the eye's own adaptation to the dark between the street lamps lifts it out of black
@@ -64,79 +121,71 @@ pub(crate) fn tone_contrast(log_pre: f32) -> f32 {
     day + (night - day) * t
 }
 
-/// How much of the sun the enhanced sky's cumulus lets through to the camera: the same
-/// cloud the sky shader draws (sky_enhanced.wgsl `cloud_base_shape`, `cloud_sigma`: the
-/// shape map's heaps cut by the cover, rounded with height, without the billows), its
-/// extinction integrated along the sun's direction through the layer, over a few rays a
-/// few tens of metres apart (the penumbra of a cloud a kilometre and a half up).
-pub(crate) const CLOUD_SHADOW_EROSION: f32 = 0.15;
 /// How far the exposure follows the light into a cloud's shadow (log terms).
 pub(crate) const CLOUD_SHADE_ADAPT: f32 = 0.5;
 
-pub(crate) fn cloud_sun_transmittance(shape: &[u8], lighting: &Lighting, cam_rel: Vec3, ro: DVec3) -> f32 {
-    const BOTTOM: f32 = 1400.0;
-    const TOP: f32 = 2800.0;
-    const PERIOD: f32 = 13000.0;
-    const SIGMA: f32 = 0.035;
-    let s = lighting.sun_dir.normalize_or_zero();
-    if s.z <= 0.02 || shape.is_empty() {
-        return 1.0;
-    }
-    let size = (clouds::SHAPE_SIZE / 2) as usize;
-    if shape.len() < size * size * 4 {
-        return 1.0;
-    }
-    let texel = |x: i64, y: i64| {
-        let (x, y) = (x.rem_euclid(size as i64) as usize, y.rem_euclid(size as i64) as usize);
-        let i = (y * size + x) * 4;
-        [shape[i] as f32 / 255.0, shape[i + 1] as f32 / 255.0, shape[i + 2] as f32 / 255.0]
-    };
-    let sample = |u: f32, v: f32| {
-        let (x, y) = (u * size as f32 - 0.5, v * size as f32 - 0.5);
-        let (x0, y0) = (x.floor(), y.floor());
-        let (fx, fy) = (x - x0, y - y0);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let a = texel(x0, y0);
-        let b = texel(x0 + 1, y0);
-        let c = texel(x0, y0 + 1);
-        let d = texel(x0 + 1, y0 + 1);
-        let mut o = [0.0f32; 3];
-        for k in 0..3 {
-            o[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
+/// The cumulus layer's bottom and top in the render origin's frame (where the camera and the
+/// sky shader are): the weather model's heights are above the ground (the fog's base, under
+/// the player's vehicle or just under the camera), so a map in the hills keeps its clouds.
+pub(crate) fn cloud_levels(lighting: &Lighting, cam_rel: Vec3, ro: DVec3) -> [f32; 2] {
+    match lighting.cloud_layer {
+        Some([b, t]) => {
+            let ground = match lighting.fog_base.or(lighting.inside.map(|v| v.0.z)) {
+                Some(z) => (z - ro.z) as f32,
+                None => cam_rel.z - 2.0,
+            };
+            [ground + b, ground + t]
         }
-        o
-    };
-    let lin = |a: f32, b: f32, v: f32| ((v - a) / (b - a)).clamp(0.0, 1.0);
-    let cover = lighting.cloud_density.clamp(0.0, 1.0);
-    // (less the billows' erosion, which the sky shader takes off the heaps' edges and this
-    // leaves out: on average about this much of the cover)
-    let coverage = (0.3 + cover * 0.55 - CLOUD_SHADOW_EROSION).clamp(0.0, 1.0);
-    let origin = glam::Vec2::new(ro.x.rem_euclid(CLOUD_ORIGIN_PERIOD) as f32, ro.y.rem_euclid(CLOUD_ORIGIN_PERIOD) as f32);
+        None => [1400.0, 2800.0],
+    }
+}
+
+/// How much of the sun the enhanced sky's clouds let through to the camera: the same
+/// clouds the sky shader draws (sky_enhanced.wgsl `cloud_density`, with the detail's
+/// erosion on average, see `cloud_field::layer_sigma`), their extinction integrated along
+/// the sun's direction through the layer, over a few rays a few tens of metres apart (the
+/// penumbra of a cloud a kilometre and a half up).
+pub(crate) fn cloud_sun_transmittance(
+    cpu: &super::cloud_field::CloudCpu,
+    lighting: &Lighting,
+    cam_rel: Vec3,
+    ro: DVec3,
+) -> f32 {
+    let [bottom, top] = cloud_levels(lighting, cam_rel, ro);
+    let s = lighting.sun_dir.normalize_or_zero();
+    if s.z <= 0.02 || cpu.is_empty() {
+        return 1.0;
+    }
+    let clouds = super::cloud_field::CloudParams::of(lighting);
+    let origin = glam::Vec2::new(
+        ro.x.rem_euclid(CLOUD_ORIGIN_PERIOD) as f32,
+        ro.y.rem_euclid(CLOUD_ORIGIN_PERIOD) as f32,
+    );
     let drift = glam::Vec2::new(lighting.cloud_offset[0], lighting.cloud_offset[1]) * 2500.0;
-    let t0 = (BOTTOM - cam_rel.z).max(0.0) / s.z;
-    let t1 = ((TOP - cam_rel.z).max(0.0) / s.z).min(t0 + 12_000.0);
+    let base_shift = drift * (super::cloud_field::BASE_DRIFT - 1.0);
+    let depth = top - bottom;
+    let t0 = (bottom - cam_rel.z).max(0.0) / s.z;
+    let t1 = ((top - cam_rel.z).max(0.0) / s.z).min(t0 + 12_000.0);
     let steps = 24;
     let ds = (t1 - t0) / steps as f32;
     let side = glam::Vec2::new(-s.y, s.x).normalize_or_zero();
+    let along = glam::Vec2::new(s.x, s.y).normalize_or_zero();
     let mut sum = 0.0;
-    let offsets = [glam::Vec2::ZERO, side * 40.0, -side * 40.0, glam::Vec2::new(s.x, s.y).normalize_or_zero() * 40.0, -glam::Vec2::new(s.x, s.y).normalize_or_zero() * 40.0];
+    let offsets = [
+        glam::Vec2::ZERO,
+        side * 40.0,
+        -side * 40.0,
+        along * 40.0,
+        -along * 40.0,
+    ];
     for off in offsets {
-        let mut od = 0.0;
+        let mut od = 0.0f32;
         for k in 0..steps {
             let t = t0 + (k as f32 + 0.5) * ds;
             let p = cam_rel + s * t;
-            let h = (p.z - BOTTOM) / (TOP - BOTTOM);
-            if !(0.0..1.0).contains(&h) {
-                continue;
-            }
+            let h = (p.z - bottom) / depth;
             let g = glam::Vec2::new(p.x, p.y) + origin + off + drift;
-            let m = sample(g.x / PERIOD, g.y / PERIOD);
-            let lo = m[1] - 1.0;
-            let n = h * h * (0.7 + m[2]) + (1.0 - h).powi(16);
-            let base = (m[0] - n - lo) / (1.0 - lo) * (lin(0.0, 0.1, h) - lin(0.6, 1.0, h));
-            let x = ((base + coverage - 1.0) / 0.12).clamp(0.0, 1.0);
-            let dens = x * x * (3.0 - 2.0 * x) * (h / 0.2).min(1.0);
-            od += dens * SIGMA * ds;
+            od += super::cloud_field::layer_sigma(cpu, g, h, depth, base_shift, &clouds) * ds;
         }
         sum += (-od).exp();
     }
@@ -193,8 +242,18 @@ pub(crate) fn lamp_sky_glow(scene: &Scene, cam_rel: Vec3) -> f32 {
 /// the sides of a narrow view - the meter read a moonless night while the picture was full
 /// of lit streets, and the eye's adaptation to that dark lifted every lamp's light to
 /// white (the modded maps' lamps, spaced and placed differently from the stock ones, most).
-pub(crate) fn view_lamp_light(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, camera: &Camera, aspect: f32, ground: Option<f32>, seen: &dyn Fn(DVec3) -> f32) -> f32 {
-    let ground = ground.filter(|g| g.is_finite() && *g < cam_rel.z - 0.3).unwrap_or(cam_rel.z - 1.6);
+pub(crate) fn view_lamp_light(
+    lights: &[PointLight],
+    ro: DVec3,
+    cam_rel: Vec3,
+    camera: &Camera,
+    aspect: f32,
+    ground: Option<f32>,
+    seen: &dyn Fn(DVec3) -> f32,
+) -> f32 {
+    let ground = ground
+        .filter(|g| g.is_finite() && *g < cam_rel.z - 0.3)
+        .unwrap_or(cam_rel.z - 1.6);
     let (f, r, u) = (camera.forward(), camera.right(), camera.up());
     let ty = (camera.fov_deg.to_radians() * 0.5).tan();
     let tx = ty * aspect.max(0.1);
@@ -233,7 +292,11 @@ pub(crate) fn view_lamp_light(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, c
         }
         let p = (l.position - ro).as_vec3();
         let lum = 0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2];
-        let core = if l.core > 0.0 { l.core } else { l.radius * 0.125 };
+        let core = if l.core > 0.0 {
+            l.core
+        } else {
+            l.radius * 0.125
+        };
         for (pi, x) in points.iter().enumerate() {
             let to = *x - p;
             let d2 = to.length_squared();
@@ -248,11 +311,16 @@ pub(crate) fn view_lamp_light(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, c
                 // profile (lamp_air.wgsl `headlamp`)
                 let g = Vec3::new(x.x, x.y, p.z - 0.8) - p;
                 let gd2 = g.length_squared();
-                headlamp_profile(g / gd2.sqrt().max(1e-3), l.direction, l.beam > 0.0) / gd2.max(0.3) * window
+                headlamp_profile(g / gd2.sqrt().max(1e-3), l.direction, l.beam > 0.0) / gd2.max(0.3)
+                    * window
             } else {
                 let mut e = core * core / (d2 * d2 + core.powi(4)).sqrt() * window;
                 if l.direction.length_squared() > 1e-6 {
-                    e *= atmosphere::smoothstep(l.cone[1], l.cone[0], t.dot(l.direction.normalize()));
+                    e *= atmosphere::smoothstep(
+                        l.cone[1],
+                        l.cone[0],
+                        t.dot(l.direction.normalize()),
+                    );
                 } else if l.housed {
                     e *= 0.05 + 0.95 * atmosphere::smoothstep(-0.1, 0.3, -t.z);
                 }
@@ -267,7 +335,8 @@ pub(crate) fn view_lamp_light(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, c
     // floor is a moonless night's light, which every point has.
     let floor = 2e-6f32;
     let log_sum: f32 = per_point.iter().map(|v| (v + floor).ln()).sum();
-    (log_sum / per_point.len() as f32).exp() - floor + glare_veil(lights, ro, cam_rel, camera.forward(), seen)
+    (log_sum / per_point.len() as f32).exp() - floor
+        + glare_veil(lights, ro, cam_rel, camera.forward(), seen)
 }
 
 /// The lamps' and headlights' glare in view as the illuminance whose mid grey has the same
@@ -277,13 +346,27 @@ pub(crate) fn view_lamp_light(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, c
 /// off the line of sight squared (degrees), summed over the sources (CIE 146). Metered on
 /// the ground between the lamps alone, a village full of street lamps in view read as a
 /// moonless night, and the eye's adaptation to that dark lifted every lamp's light to white.
-pub(crate) fn glare_veil(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, forward: Vec3, seen: &dyn Fn(DVec3) -> f32) -> f32 {
-    let veil: f32 = glare_sources(lights, ro, cam_rel, forward).into_iter().map(|(at, v)| v * seen(at)).sum();
+pub(crate) fn glare_veil(
+    lights: &[PointLight],
+    ro: DVec3,
+    cam_rel: Vec3,
+    forward: Vec3,
+    seen: &dyn Fn(DVec3) -> f32,
+) -> f32 {
+    let veil: f32 = glare_sources(lights, ro, cam_rel, forward)
+        .into_iter()
+        .map(|(at, v)| v * seen(at))
+        .sum();
     // (the luminance of a mid-grey surface, 18 %, under this illuminance)
     veil * std::f32::consts::PI / 0.18 / 1e4
 }
 
-pub(crate) fn glare_sources(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, forward: Vec3) -> Vec<(DVec3, f32)> {
+pub(crate) fn glare_sources(
+    lights: &[PointLight],
+    ro: DVec3,
+    cam_rel: Vec3,
+    forward: Vec3,
+) -> Vec<(DVec3, f32)> {
     let f = forward.normalize_or(Vec3::Y);
     let mut sources = Vec::new();
     for l in lights {
@@ -303,7 +386,11 @@ pub(crate) fn glare_sources(lights: &[PointLight], ro: DVec3, cam_rel: Vec3, for
             continue;
         }
         let lum = 0.2126 * l.color[0] + 0.7152 * l.color[1] + 0.0722 * l.color[2];
-        let core = if l.core > 0.0 { l.core } else { l.radius * 0.125 };
+        let core = if l.core > 0.0 {
+            l.core
+        } else {
+            l.radius * 0.125
+        };
         // towards the eye: from the lamp
         let t = -to_lamp / dist;
         let k = if l.beam != 0.0 {
@@ -331,9 +418,13 @@ pub(crate) fn headlamp_profile(t: Vec3, dir: Vec3, low: bool) -> f32 {
         return 0.0;
     }
     let across = (t.x * fwd.y - t.y * fwd.x).abs() / ahead;
-    let wide = 0.12 * atmosphere::smoothstep(1.0, 0.45, across) + 0.88 * (-across * across / 0.06).exp();
+    let wide =
+        0.12 * atmosphere::smoothstep(1.0, 0.45, across) + 0.88 * (-across * across / 0.06).exp();
     // (about the horizon of the vehicle's floor, which `dir` lies in: see `lamp_air.wgsl`)
-    let (rise, tilt) = (t.z / t.truncate().length().max(1e-3), dir.z / dir.truncate().length().max(1e-3));
+    let (rise, tilt) = (
+        t.z / t.truncate().length().max(1e-3),
+        dir.z / dir.truncate().length().max(1e-3),
+    );
     let drop = (tilt - rise) / (1.0 + rise * tilt).max(1e-3);
     let mut up = (0.06 / drop.abs().max(1e-4)).powf(3.4).min(1.0);
     if low {
@@ -372,7 +463,10 @@ pub(crate) fn sun_through_fog(sigma: f32, sun_z: f32) -> f32 {
 
 /// What the enhanced sky is computed from for this light, and how much of the sun the
 /// clouds let through (the sky shader's `lights.w`, which lights the clouds and the disc).
-pub(crate) fn enhanced_sky_input(lighting: &Lighting, city_glow: f32) -> (atmosphere::SkyInput, f32) {
+pub(crate) fn enhanced_sky_input(
+    lighting: &Lighting,
+    city_glow: f32,
+) -> (atmosphere::SkyInput, f32) {
     let s = lighting.sun_dir.normalize_or_zero();
     // haze: the weather's visibility below a few kilometres thickens the aerosol
     let visibility = 2.3 / lighting.fog_density.max(1e-6);
@@ -393,7 +487,8 @@ pub(crate) fn enhanced_sky_input(lighting: &Lighting, city_glow: f32) -> (atmosp
     // the same layer. With the whole of it, an overcast day lit the street with a sun no
     // one saw, and a dense fog glowed white all round the sun (#1106).
     let closed = atmosphere::smoothstep(0.85, 1.0, lighting.cloud_density);
-    let reaching = sun_visibility * (1.0 - closed) * sun_through_fog(enhanced_weather_fog(lighting), s.z);
+    let reaching =
+        sun_visibility * (1.0 - closed) * sun_through_fog(enhanced_weather_fog(lighting), s.z);
     let input = atmosphere::SkyInput {
         sun_dir: s,
         sun_visibility: reaching,
@@ -403,14 +498,26 @@ pub(crate) fn enhanced_sky_input(lighting: &Lighting, city_glow: f32) -> (atmosp
         ground_albedo: 0.2 + 0.45 * lighting.snow.clamp(0.0, 1.0),
         tint: lighting.envir_tint,
         // (rain and mist are water: as grey as the droplets are large)
-        angstrom: day.angstrom * (1.0 - 0.6 * lighting.rain.clamp(0.0, 1.0)) * (1.0 - 0.5 * ((haze - 3.0) / 3.0).clamp(0.0, 1.0)),
+        angstrom: day.angstrom
+            * (1.0 - 0.6 * lighting.rain.clamp(0.0, 1.0))
+            * (1.0 - 0.5 * ((haze - 3.0) / 3.0).clamp(0.0, 1.0)),
         aerosol_height: day.aerosol_height,
         strat_aod: day.strat_aod,
         veil: lighting.veil.clamp(0.0, 3.0),
-        cumulus: if lighting.enhanced { (lighting.cloud_density.min(0.84)) * (1.0 - closed) } else { 0.0 },
+        cumulus: if lighting.enhanced {
+            (lighting.cloud_density.min(0.84)) * (1.0 - closed)
+        } else {
+            0.0
+        },
         moon_dir: lighting.moon_dir,
         moon_illum: lighting.moon_illum,
         city_glow,
+        deck_tau: lighting.deck_tau.unwrap_or(0.0),
+        cloud_base: lighting.cloud_layer.map_or(1400.0, |l| l[0]),
+        cloud_top: lighting.cloud_layer.map_or(2800.0, |l| l[1]),
+        storm: forced_storm()
+            .map_or(lighting.storm, |f| f.0)
+            .clamp(0.0, 1.0),
     };
     // (the disc in the sky: what the veil lets through of it as well)
     let veil_t = (-input.veil / s.z.max(0.03)).exp();
@@ -444,7 +551,11 @@ pub(crate) fn day_air(lighting: &Lighting) -> DayAir {
     static FIXED: std::sync::OnceLock<Option<Vec<f32>>> = std::sync::OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let v = omsi_cfg::flags::OMSI_DAY_AIR.var()?;
-        Some(v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect())
+        Some(
+            v.split(',')
+                .filter_map(|x| x.trim().parse::<f32>().ok())
+                .collect(),
+        )
     });
     let hash = |k: u32| {
         let mut x = lighting.day_seed.wrapping_mul(0x9E37_79B9) ^ k.wrapping_mul(0x85EB_CA6B);
@@ -456,9 +567,9 @@ pub(crate) fn day_air(lighting: &Lighting) -> DayAir {
         (x & 0xFF_FFFF) as f32 / 16_777_216.0
     };
     // 0 in midwinter, 1 in high summer (half a year later south of the equator)
-    let doy = lighting.day_of_year + if lighting.latitude < 0.0 { 182.0 } else { 0.0 };
+    let doy = lighting.day_of_year + if lighting.lat_deg < 0.0 { 182.0 } else { 0.0 };
     let summer = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * (doy - 20.0) / 365.0).cos();
-    let north = 1.0 - 0.3 * atmosphere::smoothstep(55.0, 70.0, lighting.latitude.abs());
+    let north = 1.0 - 0.3 * atmosphere::smoothstep(55.0, 70.0, lighting.lat_deg.abs());
     let snow = lighting.snow.clamp(0.0, 1.0);
     let base = (0.72 + 0.6 * summer) * north * (1.0 - 0.25 * snow);
     let mut haze = (base * ((hash(1) - 0.5) * 1.1).exp()).clamp(0.35, 3.0);
@@ -468,9 +579,19 @@ pub(crate) fn day_air(lighting: &Lighting) -> DayAir {
     let deepest = (500.0 + 1500.0 * summer) * (0.7 + 0.6 * hash(4));
     // how far the day has mixed it: by the sun's height in the morning (azimuth east of
     // south), all of it from the afternoon on (the residual layer stays into the night)
-    let sun_alt = lighting.sun_dir.normalize_or_zero().z.max(0.0).asin().to_degrees();
+    let sun_alt = lighting
+        .sun_dir
+        .normalize_or_zero()
+        .z
+        .max(0.0)
+        .asin()
+        .to_degrees();
     let morning = lighting.sun_azimuth < std::f32::consts::PI;
-    let grown = if morning { 0.35 + 0.65 * atmosphere::smoothstep(0.0, 35.0, sun_alt) } else { 1.0 };
+    let grown = if morning {
+        0.35 + 0.65 * atmosphere::smoothstep(0.0, 35.0, sun_alt)
+    } else {
+        1.0
+    };
     let mut aerosol_height = (deepest * grown).max(250.0);
     // mostly a clean stratosphere; one day in a dozen or so a vivid one
     let mut strat_aod = 0.002 + 0.004 * hash(5) + 0.03 * hash(6).powi(8);
@@ -480,7 +601,12 @@ pub(crate) fn day_air(lighting: &Lighting) -> DayAir {
         aerosol_height = f.get(2).copied().unwrap_or(aerosol_height);
         strat_aod = f.get(3).copied().unwrap_or(strat_aod);
     }
-    DayAir { haze, angstrom, aerosol_height, strat_aod }
+    DayAir {
+        haze,
+        angstrom,
+        aerosol_height,
+        strat_aod,
+    }
 }
 
 /// Has the sky moved on far enough from `a` to be computed again? The sun by a tenth of a
@@ -498,6 +624,10 @@ pub(crate) fn sky_input_differs(a: &atmosphere::SkyInput, b: &atmosphere::SkyInp
         || !near(a.strat_aod, b.strat_aod, 0.0005)
         || !near(a.veil, b.veil, 0.01)
         || !near(a.cumulus, b.cumulus, 0.02)
+        || !near(a.deck_tau, b.deck_tau, 0.5)
+        || !near(a.cloud_base, b.cloud_base, 60.0)
+        || !near(a.cloud_top, b.cloud_top, 100.0)
+        || !near(a.storm, b.storm, 0.02)
         || a.moon_dir.dot(b.moon_dir) < 0.9999
         || !near(a.moon_illum, b.moon_illum, 0.01)
         || !near(a.city_glow, b.city_glow, 0.01)
@@ -508,13 +638,20 @@ pub(crate) fn sky_input_differs(a: &atmosphere::SkyInput, b: &atmosphere::SkyInp
 }
 
 /// A sky job for the sky's helper thread: the input, and where its sky goes.
-type SkyJob = (atmosphere::SkyInput, std::sync::mpsc::Sender<atmosphere::SkyState>);
+type SkyJob = (
+    atmosphere::SkyInput,
+    std::sync::mpsc::Sender<atmosphere::SkyState>,
+);
 
 /// Compute a sky on the sky's helper thread, one for the game's life (a thread started
 /// for every new sky - every half minute of sun and with every change of the weather -
 /// cost its start and its stack's mapping on the frame thread each time).
-fn sky_worker_compute(input: atmosphere::SkyInput, tx: std::sync::mpsc::Sender<atmosphere::SkyState>) {
-    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<SkyJob>>> = std::sync::OnceLock::new();
+fn sky_worker_compute(
+    input: atmosphere::SkyInput,
+    tx: std::sync::mpsc::Sender<atmosphere::SkyState>,
+) {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<SkyJob>>> =
+        std::sync::OnceLock::new();
     let worker = WORKER.get_or_init(|| {
         let (jobs, rx) = std::sync::mpsc::channel::<SkyJob>();
         std::thread::Builder::new()
@@ -573,7 +710,23 @@ impl Renderer {
             },
         );
         if omsi_cfg::flags::OMSI_DEBUG_SKY.is_set() {
-            log::info!("sky: sun {:?} (altitude {:.1}°) sky {:?} ground {:?} exposure {:.3} table scale {:.4} haze {:.2} overcast {:.2} rain {:.2} sun visibility {:.2} moon {:?} (altitude {:.1}°, lit {:.2}) city glow {:.2}", st.sun, st.input.sun_dir.z.asin().to_degrees(), st.sky_horizontal, st.ground, st.exposure, st.lut_scale, st.input.haze, st.input.overcast, st.input.rain, st.input.sun_visibility, st.moon_light, st.input.moon_dir.normalize_or_zero().z.asin().to_degrees(), st.input.moon_illum, st.input.city_glow);
+            log::info!(
+                "sky: sun {:?} (altitude {:.1}°) sky {:?} ground {:?} exposure {:.3} table scale {:.4} haze {:.2} overcast {:.2} rain {:.2} sun visibility {:.2} moon {:?} (altitude {:.1}°, lit {:.2}) city glow {:.2}",
+                st.sun,
+                st.input.sun_dir.z.asin().to_degrees(),
+                st.sky_horizontal,
+                st.ground,
+                st.exposure,
+                st.lut_scale,
+                st.input.haze,
+                st.input.overcast,
+                st.input.rain,
+                st.input.sun_visibility,
+                st.moon_light,
+                st.input.moon_dir.normalize_or_zero().z.asin().to_degrees(),
+                st.input.moon_illum,
+                st.input.city_glow
+            );
         }
         if let Some(p) = self.tone.probe.as_mut() {
             p.sched.sky_new = true;
@@ -584,10 +737,21 @@ impl Renderer {
     /// The enhanced path's light for this frame: the sky (recomputed when the sun or the
     /// weather has moved on), the exposure following it, the sky table and the uniform.
     /// Returns whether the reflection probe is to be drawn this frame.
-    pub(crate) fn prepare_enhanced(&mut self, lighting: &Lighting, cam_rel: Vec3, ro: DVec3, dt: f32) -> bool {
-        let (input, sun_visibility) = enhanced_sky_input(lighting, self.sky.city_glow.unwrap_or(1.0));
+    pub(crate) fn prepare_enhanced(
+        &mut self,
+        lighting: &Lighting,
+        cam_rel: Vec3,
+        ro: DVec3,
+        dt: f32,
+    ) -> bool {
+        let (input, sun_visibility) =
+            enhanced_sky_input(lighting, self.sky.city_glow.unwrap_or(1.0));
         // (a sky taken in by an earlier frame: the probe's turn has come)
-        let sky_new = self.tone.probe.as_mut().is_some_and(|p| std::mem::take(&mut p.sched.sky_new));
+        let sky_new = self
+            .tone
+            .probe
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.sched.sky_new));
         // A new sky takes a few milliseconds: it is computed on a helper thread and taken in
         // when it is ready. A picture on its own, and the first frame, wait for it.
         if let Some((_, rx)) = &self.sky.sky_job {
@@ -600,11 +764,11 @@ impl Renderer {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        let pending = self
-            .sky.sky_job
+        let pending = self.sky.sky_job.as_ref().map(|j| j.0).or(self
+            .sky
+            .sky_state
             .as_ref()
-            .map(|j| j.0)
-            .or(self.sky.sky_state.as_ref().map(|st| st.input));
+            .map(|st| st.input));
         if pending
             .map(|i| sky_input_differs(&i, &input))
             .unwrap_or(true)
@@ -628,7 +792,11 @@ impl Renderer {
             } else {
                 1.0
             };
-            let k = if self.instant_exposure || dt <= 0.0 { 1.0 } else { 1.0 - (-dt / 0.7).exp() };
+            let k = if self.instant_exposure || dt <= 0.0 {
+                1.0
+            } else {
+                1.0 - (-dt / 0.7).exp()
+            };
             if omsi_cfg::flags::OMSI_DEBUG_SKY.is_set() {
                 // (what share of the sky's directions are clear, against the cover asked for)
                 let mut clear = 0;
@@ -643,12 +811,17 @@ impl Renderer {
                     }
                     n += 1;
                 }
-                log::info!("cloud sun: {now:.3} here, {clear} of {n} directions clear (cover {:.2})", lighting.cloud_density);
+                log::info!(
+                    "cloud sun: {now:.3} here, {clear} of {n} directions clear (cover {:.2})",
+                    lighting.cloud_density
+                );
             }
             let t = self.sky.cloud_sun.map(|c| c + (now - c) * k).unwrap_or(now);
             self.sky.cloud_sun = Some(t);
             t
         };
+        // the clouds' shadow over the land, for the main pass and the fog pass
+        let (cloud_f1, cloud_f2) = self.update_cloud_field(lighting, cam_rel, ro, cloud_t);
         let st = self.sky.sky_state.as_ref().expect("sky state");
         // the exposure follows the light over a second or two (in log space); an offscreen
         // picture and the first frame take it at once
@@ -672,8 +845,15 @@ impl Renderer {
             None => st.e_rest,
         };
         let full = atmosphere::exposure_for(st.e_sun + e_rest).max(1e-6).ln();
-        let shaded = atmosphere::exposure_for(st.e_sun * cloud_t + e_rest).max(1e-6).ln();
-        let target = full + (shaded - full) * CLOUD_SHADE_ADAPT;
+        let shaded = atmosphere::exposure_for(st.e_sun * cloud_t + e_rest)
+            .max(1e-6)
+            .ln();
+        // (and the weather's gloom: an overcast and a storm are seen darker than a clear day,
+        // the eye does not take all of it back, `atmosphere::weather_dimming`)
+        let e_nat = st.e_sun * cloud_t + (st.e_rest - st.e_artificial).max(0.0);
+        let dimming = atmosphere::weather_dimming(e_nat, st.e_clear, st.input.sun_dir.z)
+            * atmosphere::rain_gloom(st.input.rain, st.input.sun_dir.z);
+        let target = full + (shaded - full) * CLOUD_SHADE_ADAPT + dimming.ln();
         let log_exposure = match self.tone.exposure {
             // (the eye takes to brighter light within a second, to the dark over several:
             // the cones' light adaptation is fast, their dark adaptation slow)
@@ -727,52 +907,41 @@ impl Renderer {
             }
             None => (false, 1.0),
         };
-        // the sky cube's eye (see Probe::cube_eye): the correction for a camera that moved
-        // away from it is exact for the base of the clouds, and wrong by up to the layer's
-        // depth over their distance; a climb shows far sooner than driving along
-        let cam_w = ro + cam_rel.as_dvec3();
-        let eye_off = match self.tone.probe.as_mut() {
-            Some(p) => {
-                let to_clouds = (1400.0 - cam_rel.z as f64).max(120.0);
-                let far = match p.cube_eye {
-                    Some(e) if p.cube_filled => {
-                        let m = cam_w - e;
-                        // (a third of what it was: flying the free camera fast, the clouds
-                        // drifted with the old cube for 400 m and then jumped back into place)
-                        (m.truncate().length() * 0.1 + m.z.abs()) / to_clouds > 0.01
-                    }
-                    _ => true,
-                };
-                if far {
-                    if p.cube_filled && !instant {
-                        // (the cube for the new eye is filled beside the one in use, a
-                        // slice a frame: redrawn whole in one frame, that frame took the
-                        // six faces' 17 ms)
-                        p.sched.start_staging(cam_w);
-                    } else {
-                        p.cube_eye = Some(cam_w);
-                        p.sched.cancel_staging();
-                    }
-                }
-                if p.sched.staging_full() {
-                    // (filled: it goes over the one in use in this frame's prepass, and
-                    // this frame's uniform has its eye)
-                    if let Some(e) = p.sched.staging_eye.take() {
-                        if omsi_cfg::flags::OMSI_DEBUG_SKY.is_set() {
-                            log::info!("sky cube: new eye {:.0},{:.0},{:.0} ({:.0} m from the camera now)", e.x, e.y, e.z, (e - cam_w).length());
-                        }
-                        p.cube_eye = Some(e);
-                        p.sched.swap = true;
-                    }
-                    p.sched.staged = 0;
-                }
-                (p.cube_eye.unwrap_or(cam_w) - cam_w).as_vec3()
-            }
-            None => Vec3::ZERO,
+        // the thunderstorm: its activity, and this frame's flash (OMSI_STORM forces both)
+        let forced = forced_storm();
+        let storm = forced.map_or(lighting.storm, |f| f.0).clamp(0.0, 1.0);
+        let flash = match forced {
+            Some((_, Some(seed))) => Lightning::frozen(seed),
+            _ => self.tone.flash,
         };
+        let layer = match forced {
+            Some(_) => [1100.0, 1100.0 + 300.0 + 7000.0 * storm],
+            None => cloud_levels(lighting, cam_rel, ro),
+        };
+        // the volumetric fog's medium (vol_fog.rs), and the wind's drift of its banks
+        let vol_on = self.vol_fog_enabled(lighting);
+        let (vol_fog, vol_fog2) = crate::vol_fog::slots(
+            self.lights.vol_fog.as_mut().filter(|_| vol_on),
+            lighting,
+            ro,
+            weather_fog,
+            dt,
+            self.options.cloud_shadows,
+        );
+        let dirt = crate::vehicle_dirt::pack_all(
+            &self.vehicle_dirt.list.borrow(),
+            ro,
+            crate::vehicle_dirt::dirt_weather(lighting),
+        );
         let u = EnhancedUniform {
             // (self-lit surfaces at their own brightness after the metering, see ExposureLog)
-            exposure: [pre, 2f32.powf(-self.tone.exposure_log.as_ref().map(|l| l.ev).unwrap_or(0.0)).clamp(0.7, 1.6), pre * WINDOW_RADIANCE, 1.6],
+            exposure: [
+                pre,
+                2f32.powf(-self.tone.exposure_log.as_ref().map(|l| l.ev).unwrap_or(0.0))
+                    .clamp(0.7, 1.6),
+                pre * WINDOW_RADIANCE,
+                1.6,
+            ],
             sun: (st.sun * cloud_t).extend(SUN_RADIUS).to_array(),
             sh,
             ground: st.ground.extend(st.lut_scale).to_array(),
@@ -788,19 +957,43 @@ impl Renderer {
             sun_disc: st.sun_disc.extend(dt).to_array(),
             debug: [
                 debug_view(),
-                omsi_cfg::flags::OMSI_PUDDLE_F0.parse::<f32>()
-                    .filter(|v| v.is_finite()).unwrap_or(0.08).clamp(0.02, 0.2),
-                omsi_cfg::flags::OMSI_ENV_PHOTO.parse()
-                    .unwrap_or(1.0),
+                omsi_cfg::flags::OMSI_PUDDLE_F0
+                    .parse::<f32>()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.08)
+                    .clamp(0.02, 0.2),
+                omsi_cfg::flags::OMSI_ENV_PHOTO.parse().unwrap_or(1.0),
                 // the tone curve's contrast, which self-lit pictures undo (`display_level`)
                 tone_contrast(log_exposure),
             ],
-            eye: eye_off.extend(if lighting.low_clouds { CLOUD_STEPS_LOW } else { CLOUD_STEPS } as f32).to_array(),
+            // (w: the steps of the clouds' march; xyz no longer used - the sky cube is drawn
+            // from the camera)
+            eye: [
+                0.0,
+                0.0,
+                0.0,
+                if lighting.low_clouds {
+                    CLOUD_STEPS_LOW
+                } else if lighting.rain > 0.0 || lighting.snowfall > 0.0 {
+                    CLOUD_STEPS_PRECIP
+                } else {
+                    CLOUD_STEPS
+                } as f32,
+            ],
             // x how bright an LED panel's dots burn (see `MaterialExtra::led`; the settings'
             // 16 levels give 0 = off .. 3.75), y whether the LED panels' `\S:n` masks keep
             // their mip chain (0: at full resolution, the dots stay visible when small)
-            led: [lighting.led_glow, lighting.led_mips, 0.0, 0.0],
-            moon: lighting.moon_dir.normalize_or_zero().extend(MOON_RADIUS).to_array(),
+            led: [
+                lighting.led_glow,
+                lighting.led_mips,
+                if self.options.light_glow { 1.0 } else { 0.0 },
+                self.nightmap_glow,
+            ],
+            moon: lighting
+                .moon_dir
+                .normalize_or_zero()
+                .extend(MOON_RADIUS)
+                .to_array(),
             // (w of the first: the veil's optical depth, which the sky draws as the high
             // layer; of the second: how far the veil spreads the sun, which softens shadows)
             cloud_sun: {
@@ -810,8 +1003,67 @@ impl Renderer {
                 c
             },
             condensation: lighting.condensation,
-            moon_light: st.moon_light.extend(if lighting.casts_moon_shadows() { 1.0 } else { 0.0 }).to_array(),
-            moon_disc: st.moon_disc.extend((1.0 - 0.18 * (st.input.haze - 1.0).max(0.0)).clamp(0.2, 1.0) * 0.55).to_array(),
+            layers: [layer[0], layer[1], lighting.alto, storm],
+            flash: [flash.light, flash.dir[0], flash.dir[1], flash.elevation],
+            flash2: {
+                let (c, s) = (flash.elevation.cos(), flash.elevation.sin());
+                [
+                    flash.dir[0] * c,
+                    flash.dir[1] * c,
+                    s,
+                    flash.bolt * flash.channel,
+                ]
+            },
+            flash3: [flash.seed, 0.0, 0.0, 0.0],
+            cloud_f1,
+            cloud_f2,
+            pane_tilt: lighting.pane_tilt,
+            // x the share of the sun the clouds over the camera let through, y the share of
+            // the natural light that comes diffuse (0 all sun .. 1 none: how flat the
+            // weather's light is, how weak its shadows), z the weather's dimming of the
+            // picture (EV, <= 0), w the cloud cover
+            clouds_ext: [
+                cloud_t,
+                1.0 - (st.e_sun * cloud_t / e_nat.max(1e-9)).clamp(0.0, 1.0),
+                dimming.log2(),
+                lighting.cloud_density.clamp(0.0, 1.0),
+            ],
+            // x the deck's optical depth (0 without one), y the storm
+            clouds_ext2: [st.deck_tau, st.input.storm, 0.0, 0.0],
+            vol_fog,
+            vol_fog2,
+            precip_ext: crate::precip::precip_ext(lighting),
+            // (free)
+            glass_ext: [0.0; 4],
+            // x the share of the sun's light through the clouds that still comes as a beam and
+            // casts a shadow (enhanced/01_brdf_shadow.wgsl `sun_scattered` takes the rest as a
+            // shadowless light from the sky): a thickening stratus deck and a veil of high cloud
+            // spread it, so that under a grey sky the shadows fade and the light goes flat while
+            // what is left of the sun is kept; y 1 (set)
+            pbr_ext: {
+                let deck = atmosphere::smoothstep(0.3, 0.85, input_overcast);
+                let spread = 1.0 - (-st.input.veil / st.input.sun_dir.z.max(0.03)).exp();
+                let beam = (1.0 - 0.85 * deck) * (1.0 - 0.6 * spread);
+                [beam.clamp(0.0, 1.0), 1.0, 0.0, 0.0]
+            },
+            rt_ext: [0.0; 4],
+            dirt_n: dirt.n,
+            dirt: dirt.rows,
+            wipe: dirt.wipe,
+            dirt_grid: dirt.grid.at,
+            dirt_cells: dirt.grid.cells,
+            moon_light: st
+                .moon_light
+                .extend(if lighting.casts_moon_shadows() {
+                    1.0
+                } else {
+                    0.0
+                })
+                .to_array(),
+            moon_disc: st
+                .moon_disc
+                .extend((1.0 - 0.18 * (st.input.haze - 1.0).max(0.0)).clamp(0.2, 1.0) * 0.55)
+                .to_array(),
         };
         self.queue
             .write_buffer(&self.tone.enh_buf, 0, bytemuck::bytes_of(&u));
@@ -820,15 +1072,17 @@ impl Renderer {
     }
 }
 
-/// Steps of the enhanced clouds' march through their layer (sky_enhanced.wgsl
-/// `cloud_layer`), and with the low cloud quality (`Lighting::low_clouds`).
-pub(crate) const CLOUD_STEPS: u32 = 56;
-pub(crate) const CLOUD_STEPS_LOW: u32 = 20;
+/// Steps of the window's clouds' march through their layer (clouds_ss.wgsl
+/// `fs_cloud_trace`), and with the low cloud quality (`Lighting::low_clouds`).
+pub(crate) const CLOUD_STEPS: u32 = 40;
+pub(crate) const CLOUD_STEPS_PRECIP: u32 = 56;
+pub(crate) const CLOUD_STEPS_LOW: u32 = 28;
+/// The window's trace: its four jittered rounds and the history smooth the coarser steps.
+pub(crate) const CLOUD_STEPS_WINDOW: u32 = 32;
 
-/// Face size of the enhanced sky cube (see `Probe::cube_view`): about as many texels per
-/// degree as a 1600-pixel-wide picture has pixels at half its size (at 512 the clouds'
-/// edges stood in blocks of three or four pixels).
-pub(crate) const SKY_CUBE_SIZE: u32 = 1024;
+/// Face size of the enhanced sky cube (see `Probe::cube_view`): the reflections' sky and
+/// the mirrors', no longer the window's (whose clouds are traced per pixel).
+pub(crate) const SKY_CUBE_SIZE: u32 = 256;
 /// Redraw rounds of a sky cube face: each starts the clouds' steps elsewhere, and the
 /// rounds are averaged (all of them at once for a picture on its own or a new sky).
 pub(crate) const SKY_CUBE_ROUNDS: u32 = 8;
@@ -852,22 +1106,50 @@ pub(crate) const WINDOW_RADIANCE: f32 = 0.0022;
 /// The metering (see `meter_tuning`).
 pub(crate) const METER_GAIN: f32 = 0.4;
 pub(crate) const METER_TARGET: f32 = -2.84;
-// (how far the eye adapts to what it looks at beyond what the light model knows: the sun
-// in view, a dark cab or an underpass by day - two stops and a half and more for the
-// eye; at the metering's gain a snow field still comes out darkened by well under a stop)
+// (how far the eye adapts to what it looks at beyond what the light model knows. A surplus
+// (the sun in view, a snow field) is anchored by white: the eye lets it darken the picture a
+// couple of stops at the gain above, and a snow field still comes out well under a stop
+// darker. A shortfall has no such anchor - an underpass, a tunnel, a dark cab by day are
+// seen after a few seconds almost as bright as the street (the eye's range at one adaptation
+// is some five stops, but over seconds it moves across eight or more: a tunnel is a hundred
+// to three hundred times darker than the day), so it makes up most of the difference over a
+// range of six stops. At night the light model's own exposure is the adaptation (see
+// `encode_post`: this range fades out as the pre-exposure rises).)
 pub(crate) const METER_DARKEN: f32 = 2.0;
-pub(crate) const METER_BRIGHTEN: f32 = 1.6;
+pub(crate) const METER_BRIGHTEN: f32 = 6.0;
+pub(crate) const METER_SHORTFALL_GAIN: f32 = 0.85;
+/// How far the metering may brighten (EV) and how much of a shortfall it makes up, for the
+/// light model's pre-exposure (log2), the tuned reach and the tuned share. The eye's wide, fast
+/// correction is for a dark place in daylight - a tunnel, a cab, an underpass: it fades out
+/// over the dusk (by a pre-exposure of 8) and is gone by night, where the light model's own
+/// exposure is the adaptation and the old gentle metering (1.6 EV, a share of 0.4) is all
+/// there is - or every night in the blue hour and the twilight of a summer night would be
+/// shown as bright as a white night, which only a sun a few degrees under the horizon makes.
+pub(crate) fn shortfall_adaptation(log2_pre: f32, brighten: f32, gain: f32) -> (f32, f32) {
+    const GENTLE: f32 = 1.6;
+    let day = 1.0 - atmosphere::smoothstep(0.5, 3.0, log2_pre);
+    let reach = GENTLE.min(brighten) + (brighten - GENTLE).max(0.0) * day;
+    (
+        reach * (1.0 - atmosphere::smoothstep(3.0, 7.0, log2_pre)),
+        gain + (METER_SHORTFALL_GAIN - gain) * day,
+    )
+}
+/// How fast the eye follows a darker and a brighter picture (s): light adaptation of the
+/// cones takes about a second (a dazzle after a tunnel's mouth passes in that time), dark
+/// adaptation to a fraction of the way some three.
+pub(crate) const ADAPT_TO_DARK_S: f32 = 3.0;
+pub(crate) const ADAPT_TO_LIGHT_S: f32 = 0.9;
 /// The tone curve's contrast about mid grey by day and at night (see `tone_contrast`).
-pub(crate) const TONE_CONTRAST_DAY: f32 = 1.22;
+pub(crate) const TONE_CONTRAST_DAY: f32 = 1.3;
 pub(crate) const TONE_CONTRAST_NIGHT: f32 = 0.94;
 /// How far night vision takes the colour out of a dark scene (post.wgsl `night_vision`).
 pub(crate) const NIGHT_VISION: f32 = 0.3;
 /// The sun's angular radius: the real 0.2665° (16 minutes of arc). Drawn 40 % larger, with
 /// the glare round it, the sun looked far too big (#2400).
 pub(crate) const SUN_RADIUS: f32 = 0.00465;
-/// The moon's, as drawn (the real one is as large as the sun's; a little more, as the
-/// eye sees it).
-pub(crate) const MOON_RADIUS: f32 = 0.0062;
+/// The moon's, as drawn (the real one is 0.0045, as large as the sun; a little more, as
+/// the eye sees it).
+pub(crate) const MOON_RADIUS: f32 = 0.0052;
 
 #[cfg(test)]
 mod beam_tests {
@@ -886,10 +1168,19 @@ mod beam_tests {
             // the same point on a road rising at the bus's pitch, seen from the pitched lamp
             let t = (pitched * ahead + Vec3::new(0.0, -p.sin(), p.cos()) * -down).normalize();
             let ramp = headlamp_profile(t, pitched, true);
-            assert!((flat - ramp).abs() < 1e-3 * flat.max(1.0), "{ahead} m: {flat} level, {ramp} on the ramp");
+            assert!(
+                (flat - ramp).abs() < 1e-3 * flat.max(1.0),
+                "{ahead} m: {flat} level, {ramp} on the ramp"
+            );
             assert!(flat > 0.1);
         }
         // above the floor's horizon the low beam is cut off either way
-        assert!(headlamp_profile((pitched * 30.0 + Vec3::new(0.0, -p.sin(), p.cos()) * 1.0).normalize(), pitched, true) < 0.05);
+        assert!(
+            headlamp_profile(
+                (pitched * 30.0 + Vec3::new(0.0, -p.sin(), p.cos()) * 1.0).normalize(),
+                pitched,
+                true
+            ) < 0.05
+        );
     }
 }

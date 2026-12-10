@@ -1,5 +1,5 @@
 use omsi_platform::updater::{self, Release, Status, Updater};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Mutex;
 
 static UPDATER: Mutex<Option<Updater>> = Mutex::new(None);
@@ -9,12 +9,18 @@ fn with<T>(f: impl FnOnce(&mut Updater) -> T) -> T {
     f(held.get_or_insert_with(Updater::default))
 }
 
+/// Whether the launcher's own update is being installed (the self-test and the swap). Not
+/// while restarting: `update_relaunch` ends the program in that state.
+pub fn installing() -> bool {
+    UPDATER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|u| matches!(u.status(), Status::Installing(_)))
+}
+
 pub fn allowed() -> bool {
     !updater::STORE_BUILD && !omsi_cfg::flags::OMSI_NO_UPDATE.is_set()
 }
 
 fn release_json(r: &Release) -> Value {
-    json!({ "version": r.version, "page": r.page, "size": r.size })
+    json!({ "version": r.version, "page": r.page, "size": r.size, "notes": r.notes })
 }
 
 pub fn status() -> Value {
@@ -25,12 +31,24 @@ pub fn status() -> Value {
             Status::Checking => json!({ "state": "checking" }),
             Status::UpToDate => json!({ "state": "up_to_date" }),
             Status::Available(r) => json!({ "state": "available", "release": release_json(&r) }),
-            Status::Downloaded(r) => json!({ "state": "available", "release": release_json(&r), "downloaded": true }),
-            Status::Downloading { release, done, total } => json!({ "state": "downloading", "release": release_json(&release), "done": done, "total": total }),
+            Status::Downloaded(r) => {
+                json!({ "state": "available", "release": release_json(&r), "downloaded": true })
+            }
+            Status::Downloading {
+                release,
+                done,
+                total,
+            } => {
+                json!({ "state": "downloading", "release": release_json(&release), "done": done, "total": total })
+            }
             Status::Installing(r) => json!({ "state": "installing", "release": release_json(&r) }),
-            Status::WaitingForInstaller(r) => json!({ "state": "installer", "release": release_json(&r) }),
+            Status::WaitingForInstaller(r) => {
+                json!({ "state": "installer", "release": release_json(&r) })
+            }
             Status::Restarting(r) => json!({ "state": "restarting", "release": release_json(&r) }),
-            Status::Failed(msg) => json!({ "state": "failed", "message": msg }),
+            Status::Failed(msg) => {
+                json!({ "state": "failed", "message": omsi_launcher_lib::i18n::tr(&msg) })
+            }
         };
         v["current"] = json!(updater::current_version());
         v["allowed"] = json!(allowed());
@@ -57,7 +75,11 @@ pub fn check(again: bool) -> Value {
 }
 
 pub fn install(p: &dyn crate::Platform) -> Value {
-    if !omsi_launcher_lib::IN_PROCESS_GAMES && omsi_launcher_lib::instances::list().iter().any(|i| i.running) {
+    if !omsi_launcher_lib::IN_PROCESS_GAMES
+        && omsi_launcher_lib::instances::list()
+            .iter()
+            .any(|i| i.running)
+    {
         let mut v = status();
         v["refused"] = json!("game");
         return v;

@@ -107,7 +107,10 @@ fn invalid_state_releases_shared_wheel_shifter_and_cannot_drive() {
     state.pov[3] = 18000;
     let mut valid = true;
     let mut events = Vec::new();
-    assert_eq!(state_axes(&state, valid, &[true; 8], &[(-RANGE, RANGE); 8])[0], (0, 1.0));
+    assert_eq!(
+        state_axes(&state, valid, &[true; 8], &[(-RANGE, RANGE); 8])[0],
+        (0, 1.0)
+    );
     invalidate_state("G27", &mut state, &mut valid, &mut events);
     assert!(!valid);
     assert!(state_axes(&state, valid, &[true; 8], &[(-RANGE, RANGE); 8]).is_empty());
@@ -117,7 +120,7 @@ fn invalid_state_releases_shared_wheel_shifter_and_cannot_drive() {
     }
     invalidate_state("G27", &mut state, &mut valid, &mut events);
     assert_eq!(events.len(), 4); // no repeated releases
-                                 // The first valid reconnect sample compares against an empty snapshot.
+    // The first valid reconnect sample compares against an empty snapshot.
     assert_eq!(state.buttons[8], 0);
 }
 
@@ -147,17 +150,15 @@ fn button_offsets_follow_instances_not_enumeration_order() {
 /// The window that hears of devices plugged in or out opens (it is a thread's own).
 #[test]
 fn notification_window_opens() {
-    let w = std::thread::spawn(|| {
-        notification_window().map(|w| unsafe { DestroyWindow(w).is_ok() })
-    })
-    .join()
-    .unwrap();
+    let w =
+        std::thread::spawn(|| notification_window().map(|w| unsafe { DestroyWindow(w).is_ok() }))
+            .join()
+            .unwrap();
     assert_eq!(w, Some(true));
 }
 
 #[test]
-fn controller_device_filter_accepts_controllers_and_rejects_mice_keyboards_and_vendor_devices()
-{
+fn controller_device_filter_accepts_controllers_and_rejects_mice_keyboards_and_vendor_devices() {
     assert!(is_controller_device(DI8DEVTYPE_JOYSTICK, 0, 0));
     assert!(is_controller_device(DI8DEVTYPE_GAMEPAD, 0, 0));
     assert!(is_controller_device(DI8DEVTYPE_DRIVING, 0, 0));
@@ -211,4 +212,70 @@ fn an_axis_is_read_in_the_range_the_driver_reports() {
     assert!(axis_value(32_767, (0, 65_535)).abs() < 1e-4);
     assert_eq!(axis_value(70_000, (0, 65_535)), 1.0);
     assert_eq!(axis_value(RANGE / 2, (0, 0)), 0.5);
+}
+
+/// The forces go to X when the driver lists Y first: a MOZA R5 Base marks both as having a
+/// motor and lists its axes backwards, and its forces went to the pedals' axis.
+#[test]
+fn the_force_goes_to_the_lowest_axis_with_a_motor_whatever_the_drivers_order() {
+    let axis = |guid, n: u32, motor: bool| InputObject {
+        guid,
+        ty: DIDFT_ABSAXIS | (n << 8),
+        flags: if motor { DIDOI_FFACTUATOR } else { 0 },
+    };
+    // (the order and the flags the MOZA R5 Base reports)
+    let moza = [
+        axis(GUID_Slider, 2, false),
+        axis(GUID_Slider, 6, false),
+        axis(GUID_RzAxis, 5, false),
+        axis(GUID_RyAxis, 4, false),
+        axis(GUID_RxAxis, 3, false),
+        axis(GUID_ZAxis, 7, false),
+        axis(GUID_YAxis, 1, true),
+        axis(GUID_XAxis, 0, true),
+    ];
+    let (_, has_axis, ff_axis) = format_objects(&moza);
+    assert_eq!(has_axis, [true; 8]);
+    assert_eq!(ff_axis, Some(0), "X steers");
+    // (a wheel whose only motor is on another axis keeps it)
+    let (_, _, ff_axis) = format_objects(&[axis(GUID_XAxis, 0, false), axis(GUID_RzAxis, 5, true)]);
+    assert_eq!(ff_axis, Some(5 * 4));
+}
+
+#[test]
+fn xinput_hid_paths_are_detected_by_ig_marker_only() {
+    assert!(is_xinput_hid_path(
+        r"\\?\hid#vid_045e&pid_028e&ig_00#7&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+    ));
+    assert!(is_xinput_hid_path(
+        r"\\?\HID#VID_045E&PID_028E&IG_01#8&ABCDEF&0&0000#"
+    ));
+    assert!(!is_xinput_hid_path(
+        r"\\?\hid#vid_046d&pid_c262#6&123456&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+    ));
+    assert!(!is_xinput_hid_path(""));
+}
+
+/// #3861: on a device's first read a button already down (a latching switch left in) is no
+/// press; its release later comes. Later reads tell every change, a reopened device's too.
+#[test]
+fn a_button_down_at_the_first_read_is_no_press() {
+    let (idle, mut down) = (RawState::default(), RawState::default());
+    down.buttons[3] = 0x80;
+    down.pov[0] = 0;
+    assert!(state_change_events("wheel", &idle, &down, true).is_empty());
+    assert_eq!(
+        state_change_events("wheel", &down, &idle, false),
+        [
+            ("wheel".to_string(), 3, false),
+            ("wheel".to_string(), crate::controllers::HAT_BUTTONS, false)
+        ]
+    );
+    assert_eq!(
+        state_change_events("wheel", &idle, &down, false),
+        [
+            ("wheel".to_string(), 3, true),
+            ("wheel".to_string(), crate::controllers::HAT_BUTTONS, true)
+        ]
+    );
 }

@@ -1,0 +1,158 @@
+use super::*;
+
+pub(super) fn option_set_environment(
+    app: &mut App,
+    verb: &str,
+    _arg: &str,
+    v: f32,
+) -> Option<(&'static str, String)> {
+    match verb {
+        // the clock set directly: the hour or the minute (the seconds stay)
+        "hour" | "minute" => {
+            if app
+                .net
+                .lan
+                .as_ref()
+                .is_some_and(|l| l.role == omsi_net::Role::Client)
+            {
+                app.service_msg = Some(("In a LAN session the host sets the clock".into(), 3.0));
+                return None;
+            }
+            let t = app.clock.time;
+            let (h, m) = (
+                ((t / 3600.0) as i64).rem_euclid(24),
+                ((t / 60.0) as i64) % 60,
+            );
+            let (h, m) = if verb == "hour" {
+                (v.round() as i64, m)
+            } else {
+                (h, v.round() as i64)
+            };
+            let target = (h * 3600 + m * 60) as f64 + t % 60.0;
+            app.shift_clock(target - t);
+            None
+        }
+        // the weather, made by hand (what the preset was stays as it was but for this)
+        "visibility" => {
+            app.edit_weather(|w| w.fog.0 = v);
+            None
+        }
+        "rain_amt" => {
+            app.edit_weather(|w| {
+                w.precip[1] = (v * 255.0).round();
+                if v > 0.0 && w.precip[0] < 0.5 {
+                    w.precip[0] = 1.0;
+                }
+            });
+            None
+        }
+        "wet" => {
+            let mut c = custom_state(app);
+            c.road_wetness = v;
+            app.set_custom_weather(c);
+            None
+        }
+        "cloud_cover" => {
+            // (and the kind the cover stands nearest: the picture the sky is drawn with)
+            let v = v.clamp(0.0, 1.0);
+            app.edit_weather(|w| {
+                w.cloud_cover = Some(v);
+                w.clouds.0 = CLOUD_KINDS[crate::weather_setup::cloud_kind_nearest(v)]
+                    .id
+                    .to_string();
+                if v <= 0.0 {
+                    w.clouds.1 = 0.0;
+                }
+            });
+            None
+        }
+        "humidity" => {
+            let mut c = custom_state(app);
+            c.humidity = v;
+            app.set_custom_weather(c);
+            None
+        }
+        "temp" => {
+            app.edit_weather(|w| w.temp.0 = v);
+            None
+        }
+        "wind_speed" => {
+            app.edit_weather(|w| w.wind.1 = v);
+            None
+        }
+        "wind_dir" => {
+            app.edit_weather(|w| w.wind.0 = v);
+            None
+        }
+        "nightmap_glow" => {
+            app.settings.nightmap_glow = v.clamp(0.0, 4.0);
+            Some(("nightmap_glow", app.settings.nightmap_glow.to_string()))
+        }
+        "driving_motion_blur_intensity" => {
+            app.settings.driving_motion_blur_intensity = v.clamp(0.0, 1.0);
+            Some((
+                "driving_motion_blur_intensity",
+                app.settings.driving_motion_blur_intensity.to_string(),
+            ))
+        }
+        _ => set_graphics_brightness(app, verb, v),
+    }
+}
+
+/// Switches added after options.rs reached its size cap, read here from `toggle_now`'s last
+/// arm.
+pub(super) fn toggle_now_more(app: &App, id: &str) -> Option<bool> {
+    let s = &app.settings;
+    Some(match id {
+        "notes_tickets_right" => s.notes_tickets_right,
+        "window_frost" => s.window_frost,
+        "hud_safe_area" => s.hud_safe_area,
+        "ground_bump" => s.ground_bump,
+        "driving_motion_blur" => s.driving_motion_blur,
+        _ => return None,
+    })
+}
+
+/// Switches added after options.rs reached its size cap, set here from `toggle_set`'s last
+/// step.
+pub(super) fn toggle_set_more(
+    app: &mut App,
+    id: &str,
+    on: bool,
+    bit: String,
+) -> Option<(&'static str, String)> {
+    match id {
+        "notes_tickets_right" => {
+            app.settings.notes_tickets_right = on;
+            Some(("notes_tickets_right", bit))
+        }
+        "window_frost" => {
+            app.settings.window_frost = on;
+            Some(("window_frost", bit))
+        }
+        "hud_safe_area" => {
+            app.settings.hud_safe_area = on;
+            Some(("hud_safe_area", bit))
+        }
+        "ground_bump" => {
+            app.settings.ground_bump = on;
+            Some(("ground_bump", bit))
+        }
+        "driving_motion_blur" => {
+            app.settings.driving_motion_blur = on;
+            Some(("driving_motion_blur", bit))
+        }
+        _ => None,
+    }
+}
+
+/// Sliders added after options.rs reached its size cap, read here from `option_now`'s last arm
+/// (set in `option_set_environment` above).
+pub(super) fn option_now_more(app: &App, verb: &str) -> Option<f32> {
+    let s = &app.settings;
+    Some(match verb {
+        "nightmap_glow" => s.nightmap_glow,
+        "driving_motion_blur_intensity" => s.driving_motion_blur_intensity,
+        _ => return None,
+    })
+}

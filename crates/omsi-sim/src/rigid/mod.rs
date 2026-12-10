@@ -25,9 +25,12 @@ use glam::{DVec2, DVec3, Quat, Vec2, Vec3};
 use omsi_vehicle::Vehicle;
 
 mod body;
-mod tyre;
+pub mod load;
+pub mod realism;
+mod settle;
 #[cfg(test)]
 mod tests;
+mod tyre;
 
 use tyre::{track_walls, tread_step, tyre_line};
 
@@ -194,6 +197,8 @@ pub struct RigidWheel {
     pub max_force: f32,
     /// `Axle_Springfactor_*`: air suspensions scale the spring with the bellows pressure.
     pub spring_factor: f32,
+    /// The kind of strut (`[suspension]`); a coil spring unless the vehicle says otherwise.
+    pub strut: Strut,
     /// Static load at rest (N), from the mass split over the axles.
     pub rest_load: f32,
     /// Current compression (m, positive = the wheel pushed up into the body) and its rate.
@@ -204,6 +209,7 @@ pub struct RigidWheel {
     pub touch: Option<f32>,
     pub on_ground: bool,
     pub rotation_deg: f32,
+    pub turned: f32,
     pub rpm: f32,
     /// Load on the tyre this step (N).
     pub load: f32,
@@ -215,8 +221,22 @@ pub struct RigidWheel {
     pub ground_seen: bool,
     /// Faces the tyre is up against.
     pub walls: Vec<WallFace>,
+    /// The `[surface]` id of what the tyre rolls on (`Axle_SurfaceID_`), the factor that
+    /// surface puts on the road's weather grip, and how much the road's unevenness lifts the
+    /// ground under the tyre at this moment (m; see [`realism::roughness`]).
+    pub surface: u8,
+    /// The surface in force, the one before it and how far (0..1, a metre) the road has
+    /// changed from the one to the other.
+    pub surface_now: u8,
+    pub surface_was: u8,
+    pub surface_mix: f32,
+    pub mu_scale: f32,
+    pub rough: f32,
     /// Horizontal push (N) of a step the tyre climbs or a wall it stands against.
     pub step_force: f32,
+    /// How far the contact patch lags behind the wheel across (m, positive to the right): the
+    /// tyre's lateral deflection, which the slip-angle model turns into a side force.
+    pub lat_defl: f32,
 }
 
 fn sign(x: f32) -> f32 {
@@ -226,6 +246,80 @@ fn sign(x: f32) -> f32 {
         -1.0
     } else {
         0.0
+    }
+}
+
+/// The kind of strut of a wheel and what it remembers (see `omsi_strut`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Strut {
+    pub kind: omsi_vehicle::vehicle::SuspensionKind,
+    /// Dry friction of leaf springs (N).
+    pub friction: f32,
+    /// The extra stiffness at 10 cm of compression, as a fraction of the spring's rate.
+    pub progression: f32,
+    /// The levelling valve's time constant (s).
+    pub level_time: f32,
+    /// What the levelling valve has added to the bellows' force (N).
+    pub preload: f32,
+}
+
+impl Default for Strut {
+    fn default() -> Strut {
+        Strut {
+            kind: omsi_vehicle::vehicle::SuspensionKind::Coil,
+            friction: 0.0,
+            progression: 0.0,
+            level_time: 4.0,
+            preload: 0.0,
+        }
+    }
+}
+
+impl Strut {
+    pub fn from_block(s: Option<omsi_vehicle::vehicle::Suspension>) -> Strut {
+        match s {
+            Some(s) => Strut {
+                kind: s.kind,
+                friction: s.friction,
+                progression: s.progression,
+                level_time: s.level_time,
+                preload: 0.0,
+            },
+            None => Strut::default(),
+        }
+    }
+
+    /// The spring's force at `t` metres of compression, rate `k` N/m. A coil spring is linear;
+    /// the other kinds stiffen by `progression` per 10 cm.
+    pub fn spring(&self, k: f32, t: f32) -> f32 {
+        use omsi_vehicle::vehicle::SuspensionKind::Coil;
+        if self.kind == Coil {
+            return k * t;
+        }
+        k * t * (1.0 + self.progression * (t / 0.10).max(0.0)) + self.preload
+    }
+
+    /// The damping force at an upward speed `v_up` (m/s): the damper, and for leaf springs
+    /// the friction of the leaves, which is there at any speed and fades to nothing at rest.
+    pub fn damping(&self, damper: f32, v_up: f32) -> f32 {
+        use omsi_vehicle::vehicle::SuspensionKind::Leaf;
+        let mut f = damper * v_up;
+        if self.kind == Leaf {
+            f += self.friction * (v_up / 0.03).tanh();
+        }
+        f
+    }
+
+    /// The levelling valve of air bellows: it lets air in or out until the body stands where
+    /// the empty bus stood (`design` m of compression), at a pace of one rate-times-error per
+    /// `level_time` seconds, so that bumps pass it by and a change of load does not.
+    pub fn level(&mut self, k: f32, t: f32, design: f32, dt: f32, load: f32) {
+        if self.kind != omsi_vehicle::vehicle::SuspensionKind::Air {
+            return;
+        }
+        self.preload += k * (t - design) / self.level_time.max(0.1) * dt;
+        // (the bellows cannot hold more than a fraction more than the load, nor suck)
+        self.preload = self.preload.clamp(-0.6 * load, 1.5 * load);
     }
 }
 
@@ -247,7 +341,11 @@ impl RigidWheel {
             self.locked = false;
         }
         if !self.slipping {
-            let wanted = if c.v_long.abs() > STANDING { c.drive - c.brake * c.v_long.signum() } else { f_long_wanted };
+            let wanted = if c.v_long.abs() > STANDING {
+                c.drive - c.brake * c.v_long.signum()
+            } else {
+                f_long_wanted
+            };
             if wanted.abs() > mu_n * 1.02 && mu_n > 0.0 && !no_slip {
                 self.slipping = true;
                 self.locked = false;
@@ -268,7 +366,9 @@ impl RigidWheel {
             }
             if !self.locked {
                 let before = self.spin;
-                self.spin += h * self.inertia_inv * (c.drive - sign(self.spin) * c.brake - sign(slide_before) * mu_n);
+                self.spin += h
+                    * self.inertia_inv
+                    * (c.drive - sign(self.spin) * c.brake - sign(slide_before) * mu_n);
                 if before != 0.0 && sign(before) != sign(self.spin) && c.brake > 0.0 {
                     self.spin = 0.0;
                     self.locked = true;
@@ -277,7 +377,11 @@ impl RigidWheel {
             let slide_after = self.spin * r - c.v_long;
             // gripping again: the wheel's speed crossed the ground's (or both stand)
             // (a slide that only now begins - zero before - has crossed nothing)
-            if sign(slide_after) * sign(slide_before) < 0.0 || (c.v_long.abs() < STANDING && self.spin.abs() * r < STANDING && c.drive.abs() <= c.brake.max(mu_n)) {
+            if sign(slide_after) * sign(slide_before) < 0.0
+                || (c.v_long.abs() < STANDING
+                    && self.spin.abs() * r < STANDING
+                    && c.drive.abs() <= c.brake.max(mu_n))
+            {
                 self.slipping = false;
                 self.locked = false;
                 self.spin = ground;
@@ -285,6 +389,7 @@ impl RigidWheel {
         }
         self.rpm = self.spin * 60.0 / std::f32::consts::TAU;
         self.rotation_deg = (self.rotation_deg + self.spin.to_degrees() * h).rem_euclid(360.0);
+        self.turned += self.spin * h;
     }
 
     /// Compression the static load gives with the current spring factor.
@@ -296,7 +401,7 @@ impl RigidWheel {
 /// The static load on each wheel of each axle (N): the weight shared so that the axle loads
 /// balance the centre of gravity (a least-squares split when there are more than two axles).
 pub fn wheel_rest_loads(def: &Vehicle) -> Vec<f32> {
-    let mass = if def.mass < 100.0 { def.mass * 1000.0 } else { def.mass }.max(500.0);
+    let mass = def.mass_kg().max(500.0);
     let cog_y = def.cog.map(|c| c[1]).unwrap_or(0.0);
     let g = 9.81;
     let n = (def.axles.len() * 2).max(1) as f32;
@@ -310,7 +415,10 @@ pub fn wheel_rest_loads(def: &Vehicle) -> Vec<f32> {
     } else {
         (mass * g / n, 0.0)
     };
-    def.axles.iter().map(|x| (a + b * x.long).max(mass * g / n * 0.2)).collect()
+    def.axles
+        .iter()
+        .map(|x| (a + b * x.long).max(mass * g / n * 0.2))
+        .collect()
 }
 
 /// A wheel on the ground in one substep, before its tyre forces are settled.
@@ -325,6 +433,8 @@ struct Contact {
     /// What the brake (and the rolling resistance) can hold.
     brake: f32,
     grip: f32,
+    /// Friction coefficient of this tyre on this road.
+    mu: f32,
     v_long: f32,
     /// Takes side forces (a coupled part's joint does not).
     lateral: bool,
@@ -384,6 +494,74 @@ pub struct CoupledPart {
     pub load: f32,
     /// The weight it hangs on the coupling (N), pressing the body down there.
     pub joint_load: f32,
+    /// The turning of its driven wheels (rad/s), whether they spin (or slide) against the
+    /// road, and their axle's `achse_inertia_inv` (see [`CoupledPart::drive_step`]).
+    pub spin: f32,
+    pub slipping: bool,
+    pub inertia_inv: f32,
+}
+
+impl CoupledPart {
+    /// One substep of the part's driven wheels, given the drive each of them is handed
+    /// (`want`, N at the tyre), the road's friction and the part's speed over the road (m/s):
+    /// what they push the part with (N, all of them). Omsi.exe runs a rear section as a
+    /// vehicle of its own whose driven wheels turn as the bus's own do (0x7e2574 adds their
+    /// turning to `n_Wheel`): they grip until the drive asks more than the road gives, and
+    /// then spin, passing on the sliding friction, until their speed meets the road's again
+    /// - as [`RigidWheel::advance_spin`]. Held at the grip without turning faster, the driven
+    /// rear axle of an articulated bus never spun on ice and the bus crept off as if the
+    /// drive were on the front section's axle (#1083).
+    pub fn drive_step(&mut self, want: f32, friction: f32, v: f32, h: f32) -> f32 {
+        let n = self.driven_wheels as f32;
+        if n == 0.0 {
+            return 0.0;
+        }
+        let r = self.radius.max(0.1);
+        let mu_n = friction * self.driven_load / n;
+        let ground = v / r;
+        let no_slip = omsi_cfg::flags::OMSI_NO_WHEEL_SLIP.is_set();
+        if !self.slipping || no_slip {
+            self.spin = ground;
+            if want.abs() <= mu_n * 1.02 || mu_n <= 0.0 || no_slip {
+                self.slipping = false;
+                return (want * n).clamp(-mu_n * n, mu_n * n);
+            }
+            self.slipping = true;
+        }
+        let slide = self.spin * r - v;
+        let pass = sign(slide) * mu_n;
+        self.spin += h * self.inertia_inv * (want - pass);
+        let after = self.spin * r - v;
+        if sign(after) * sign(slide) < 0.0
+            || (v.abs() < STANDING && self.spin.abs() * r < STANDING && want.abs() <= mu_n)
+        {
+            self.slipping = false;
+            self.spin = ground;
+        }
+        pass * n
+    }
+}
+
+/// Optional per-vehicle rear tag-axle steering override. None keeps the OMSI behavior.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TagAxleSteering {
+    /// Zero-based axle index (0 is the front axle).
+    pub axle: usize,
+    /// Multiplier of the normal geometric steering curvature.
+    pub multiplier: f32,
+    /// Fade begins at this absolute vehicle speed (km/h).
+    pub fade_start_kmh: f32,
+    /// Tag steering reaches zero at this speed (km/h).
+    pub fade_end_kmh: f32,
+}
+
+impl TagAxleSteering {
+    pub fn multiplier_at(self, speed_kmh: f32) -> f32 {
+        let start = self.fade_start_kmh.max(0.0);
+        let end = self.fade_end_kmh.max(start + 1.0);
+        let fade = ((end - speed_kmh.abs()) / (end - start)).clamp(0.0, 1.0);
+        self.multiplier.clamp(0.0, 2.0) * fade
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -402,6 +580,8 @@ pub struct RigidBody {
     pub wheels: Vec<RigidWheel>,
     /// Axle index of each wheel (two per axle, left then right).
     pub wheel_axle: Vec<usize>,
+    /// Runtime steering override for one axle; absent by default.
+    pub tag_axle_steering: Option<TagAxleSteering>,
     pub steer_deg: f32,
     /// The curvature the steering asks for this step (1/m, positive to the right).
     pub kappa: f32,
@@ -437,4 +617,34 @@ pub struct RigidBody {
     /// as OMSI's do - its wheels know no faces - and a step nobody sees (a height profile
     /// over the drawn road, a helper object's collision box) is no invisible wall.
     pub wheel_walls: bool,
+    /// How the air meets the vehicle (see [`realism::Aero`]), its density (kg/m³) and the
+    /// wind (world, m/s).
+    pub aero: realism::Aero,
+    pub air_density: f32,
+    pub wind: Vec3,
+    /// How wet the road is, 0 dry .. 1 wet .. 2 under snow (the host's `street_cond`).
+    pub wetness: f32,
+    /// Distance driven along the road (m, signed): where on the road's unevenness the
+    /// body's origin is. An axle at `y` metres from the origin is at `road_s + y`.
+    pub road_s: f64,
+    /// The road model of the "Realistic road physics" setting: slip-angle tyres, grip and
+    /// roughness by surface, wind. Off, the body is OMSI 2's (follows its wheels until the grip
+    /// is passed, one grip, no unevenness, no air drag of its own: the vehicle scripts add it to
+    /// their brake force, as in Omsi.exe).
+    pub realistic: bool,
+    /// The body as its file made it, before the people aboard were put in (see
+    /// `RigidBody::set_load`); None while nothing was ever loaded.
+    pub unloaded: Option<load::Unloaded>,
+}
+
+static REALISTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether new bodies take the realistic road model (the setting; `OMSI_REALISTIC_ROAD=1` too).
+pub fn set_realistic_default(on: bool) {
+    REALISTIC.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn realistic_default() -> bool {
+    REALISTIC.load(std::sync::atomic::Ordering::Relaxed)
+        || omsi_cfg::flags::OMSI_REALISTIC_ROAD.is_set()
 }

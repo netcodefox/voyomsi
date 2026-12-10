@@ -1,12 +1,14 @@
 //! Audio.
 
 pub mod mixer;
+pub mod packs;
 pub mod radio;
 pub mod radio_fx;
 pub mod soundset;
 pub mod spsc;
 pub mod stream;
 pub mod trace;
+pub mod trolley;
 pub mod wav;
 
 pub use mixer::{AudioEngine, Clip, Listener, VoiceId, VoiceParams};

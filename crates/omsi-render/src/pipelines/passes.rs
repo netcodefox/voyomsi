@@ -1,10 +1,10 @@
 //! The main pass's pipelines for each of the three ways the scene is drawn: vanilla into
 //! the target, enhanced into the high-range picture, and vanilla with reflections.
 
-use super::coronas::{Coronas, Precip, ADDITIVE, ALPHA_BLEND, SCREEN};
-use super::parallel::{compile_all, Job};
+use super::coronas::{ADDITIVE, ALPHA_BLEND, Coronas, Precip, SCREEN};
+use super::parallel::{Job, compile_all};
 use super::scene::SceneBase;
-use super::sky::SkyBase;
+use super::sky::SkyPipelineBase;
 use crate::*;
 
 /// What the main pass's pipelines are made from.
@@ -14,7 +14,7 @@ pub(crate) struct PassKit<'a> {
     pub coronas: &'a Coronas,
     pub snow: &'a Precip,
     pub rain: &'a Precip,
-    pub sky: &'a SkyBase,
+    pub sky: &'a SkyPipelineBase,
     pub msaa: u32,
 }
 
@@ -33,6 +33,7 @@ struct PassShaders<'a> {
 pub(crate) struct Passes {
     pub pass: PassPipelines,
     pub hdr_pass: Option<PassPipelines>,
+    pub hdr_eye_pass: Option<PassPipelines>,
     pub sky_mirror_pipeline: Option<wgpu::RenderPipeline>,
     pub reflection_pass: Option<PassPipelines>,
     pub leave_out_enhanced: bool,
@@ -56,10 +57,51 @@ fn one(made: &mut impl Iterator<Item = Made>) -> wgpu::RenderPipeline {
     made.next().flatten().expect("a pipeline of the main pass")
 }
 
-fn take(made: &mut impl Iterator<Item = Made>) -> PassPipelines {
+/// GL compiles one pipeline at a time (ANGLE on WARP took 14 min instead of 2): the plain
+/// variants would nearly triple its startup, so there every slot takes the full shader.
+fn plain_variants() -> bool {
+    !gl_backend()
+}
+
+/// Whether slot `i` of `scene`'s set is compiled with its own shader (else it shares its twin).
+/// Apple's shader compiler service aborts in its backend on the enhanced shader's plain
+/// cut-out variant (M4 Pro, macOS 27: MCObjectStreamer::emitInstruction, XPC interrupted),
+/// and the renderer fell back to 1x MSAA without snowfall: there the cut-outs keep the full one,
+/// and the other plain slots without the road dirt share the plain one with it (it aborts on
+/// them too since the bodies' drops moved behind `DIRT`).
+fn own_shader(i: usize, plain: bool, scene: &str) -> bool {
+    SceneBase::compiled_at(i, plain)
+        && !(cfg!(target_vendor = "apple")
+            && scene.starts_with("fs_enhanced")
+            && i & PIPE_PLAIN as usize != 0
+            && (pipe_kind(i as u8) == PIPE_ALPHA_TEST || i & PIPE_DIRT as usize == 0))
+}
+
+/// The rain films' set (`film`) takes the shader with only the film's code
+/// (`FILM`); a film is never plain (`MaterialUniform::is_rich`), so it has no plain slots.
+fn take_scene(
+    made: &mut impl Iterator<Item = Made>,
+    film: bool,
+    scene: &str,
+) -> Vec<wgpu::RenderPipeline> {
+    let plain = plain_variants() && !film;
+    let own: Vec<Made> = (0..SceneBase::PIPELINES)
+        .map(|i| own_shader(i, plain, scene).then(|| one(made)))
+        .collect();
+    (0..SceneBase::PIPELINES)
+        .map(|i| {
+            own[i]
+                .clone()
+                .or_else(|| own[i | PIPE_DIRT as usize].clone())
+                .unwrap_or_else(|| own[SceneBase::twin_of(i)].clone().expect("a twin"))
+        })
+        .collect()
+}
+
+fn take(made: &mut impl Iterator<Item = Made>, scene: &str) -> PassPipelines {
     PassPipelines {
-        pipelines: (0..SceneBase::PIPELINES).map(|_| one(made)).collect(),
-        rain_pipelines: (0..SceneBase::PIPELINES).map(|_| one(made)).collect(),
+        pipelines: take_scene(made, false, scene),
+        rain_pipelines: take_scene(made, true, scene),
         corona_pipeline: one(made),
         smoke_pipeline: one(made),
         snow_pipeline: made.next().flatten(),
@@ -69,37 +111,231 @@ fn take(made: &mut impl Iterator<Item = Made>) -> PassPipelines {
 }
 
 impl PassKit<'_> {
-    fn pass<'s>(&'s self, f: wgpu::TextureFormat, fs: PassShaders<'s>, jobs: &mut Vec<Job<'s, Made>>) {
+    fn pass<'s>(
+        &'s self,
+        f: wgpu::TextureFormat,
+        fs: PassShaders<'s>,
+        surfaces: bool,
+        jobs: &mut Vec<Job<'s, Made>>,
+    ) {
         let device = self.device;
-        for samples in [self.msaa, 1] {
-            for i in 0..SceneBase::PIPELINES {
-                jobs.push(Box::new(move || Some(self.scene.pipeline_at(device, f, fs.scene, samples, i))));
+        // (the second set draws the rain films, `encode_rain_film`)
+        for (film, samples) in [(false, self.msaa), (true, 1)] {
+            let plain = plain_variants() && !film;
+            // (GL keeps one shader for every slot, see `plain_variants`)
+            let film = film && plain_variants();
+            for i in (0..SceneBase::PIPELINES).filter(|&i| own_shader(i, plain, fs.scene)) {
+                jobs.push(Box::new(move || {
+                    Some(
+                        self.scene
+                            .pipeline_at_for(device, f, fs.scene, samples, i, surfaces, film),
+                    )
+                }));
             }
         }
-        jobs.push(Box::new(move || Some(self.coronas.pipeline(device, f, fs.corona, fs.corona_blend, self.msaa))));
-        jobs.push(Box::new(move || Some(self.coronas.pipeline(device, f, fs.smoke, ALPHA_BLEND, self.msaa))));
-        jobs.push(Box::new(move || (!basic_pipelines()).then(|| optional_pipeline(device, "the snowfall", || self.snow.pipeline(device, f, fs.snow, self.msaa))).flatten()));
-        jobs.push(Box::new(move || rainfall_pipeline().then(|| optional_pipeline(device, "the rainfall", || self.rain.pipeline(device, f, fs.rain, self.msaa))).flatten()));
-        jobs.push(Box::new(move || Some(self.sky.pipeline(device, f, fs.sky, self.msaa))));
+        jobs.push(Box::new(move || {
+            Some(self.coronas.pipeline_for(
+                device,
+                f,
+                fs.corona,
+                fs.corona_blend,
+                self.msaa,
+                surfaces,
+            ))
+        }));
+        jobs.push(Box::new(move || {
+            Some(
+                self.coronas
+                    .pipeline_for(device, f, fs.smoke, ALPHA_BLEND, self.msaa, surfaces),
+            )
+        }));
+        jobs.push(Box::new(move || {
+            snowfall_pipeline()
+                .then(|| {
+                    optional_pipeline(device, "the snowfall", || {
+                        self.snow
+                            .pipeline_for(device, f, fs.snow, self.msaa, surfaces)
+                    })
+                })
+                .flatten()
+        }));
+        jobs.push(Box::new(move || {
+            rainfall_pipeline()
+                .then(|| {
+                    optional_pipeline(device, "the rainfall", || {
+                        self.rain
+                            .pipeline_for(device, f, fs.rain, self.msaa, surfaces)
+                    })
+                })
+                .flatten()
+        }));
+        jobs.push(Box::new(move || {
+            Some(
+                self.sky
+                    .pipeline_for(device, f, fs.sky, self.msaa, surfaces),
+            )
+        }));
     }
 
-    pub(crate) fn build(&self, format: wgpu::TextureFormat, hdr_format: wgpu::TextureFormat, leave_out_enhanced: bool) -> Passes {
+    fn build_eye(&self) -> PassPipelines {
+        let mut jobs = Vec::new();
+        self.pass(
+            HDR_FORMAT,
+            PassShaders {
+                scene: "fs_enhanced_color",
+                corona: "fs_enhanced",
+                corona_blend: ADDITIVE,
+                smoke: "fs_smoke_enhanced",
+                snow: "fs_snow_enhanced",
+                rain: "fs_rain_enhanced",
+                sky: "fs_enhanced",
+            },
+            false,
+            &mut jobs,
+        );
+        take(
+            &mut compile_all(self.device, jobs).into_iter(),
+            "fs_enhanced_color",
+        )
+    }
+
+    pub(crate) fn build(
+        &self,
+        format: wgpu::TextureFormat,
+        hdr_format: wgpu::TextureFormat,
+        leave_out_enhanced: bool,
+    ) -> Passes {
         let enhanced = !leave_out_enhanced;
         let reflections = enhanced && !GL_BACKEND.load(std::sync::atomic::Ordering::Relaxed);
         let mut jobs: Vec<Job<Made>> = Vec::new();
-        self.pass(format, PassShaders { scene: "fs_main", corona: "fs_main", corona_blend: SCREEN, smoke: "fs_smoke", snow: "fs_snow", rain: "fs_rain", sky: "fs_main" }, &mut jobs);
+        self.pass(
+            format,
+            PassShaders {
+                scene: "fs_main",
+                corona: "fs_main",
+                corona_blend: SCREEN,
+                smoke: "fs_smoke",
+                snow: "fs_snow",
+                rain: "fs_rain",
+                sky: "fs_main",
+            },
+            rt_gbuf(),
+            &mut jobs,
+        );
         if enhanced {
-            jobs.push(Box::new(move || Some(self.sky.pipeline(self.device, format, "fs_enhanced_mirror", self.msaa))));
-            self.pass(hdr_format, PassShaders { scene: "fs_enhanced", corona: "fs_enhanced", corona_blend: ADDITIVE, smoke: "fs_smoke_enhanced", snow: "fs_snow_enhanced", rain: "fs_rain_enhanced", sky: "fs_enhanced" }, &mut jobs);
+            jobs.push(Box::new(move || {
+                Some(
+                    self.sky
+                        .pipeline(self.device, format, "fs_enhanced_mirror", self.msaa),
+                )
+            }));
+            self.pass(
+                hdr_format,
+                PassShaders {
+                    scene: "fs_enhanced",
+                    corona: "fs_enhanced",
+                    corona_blend: ADDITIVE,
+                    smoke: "fs_smoke_enhanced",
+                    snow: "fs_snow_enhanced",
+                    rain: "fs_rain_enhanced",
+                    sky: "fs_enhanced",
+                },
+                rt_gbuf(),
+                &mut jobs,
+            );
         }
         if reflections {
-            self.pass(hdr_format, PassShaders { scene: "fs_vanilla_reflections", corona: "fs_main", corona_blend: SCREEN, smoke: "fs_smoke", snow: "fs_snow", rain: "fs_rain", sky: "fs_main" }, &mut jobs);
+            self.pass(
+                hdr_format,
+                PassShaders {
+                    scene: "fs_vanilla_reflections",
+                    corona: "fs_main",
+                    corona_blend: SCREEN,
+                    smoke: "fs_smoke",
+                    snow: "fs_snow",
+                    rain: "fs_rain",
+                    sky: "fs_main",
+                },
+                rt_gbuf(),
+                &mut jobs,
+            );
         }
         let mut made = compile_all(self.device, jobs).into_iter();
-        let pass = take(&mut made);
+        let pass = take(&mut made, "fs_main");
         let sky_mirror_pipeline = enhanced.then(|| one(&mut made));
-        let hdr_pass = enhanced.then(|| take(&mut made));
-        let reflection_pass = reflections.then(|| take(&mut made));
-        Passes { pass, hdr_pass, sky_mirror_pipeline, reflection_pass, leave_out_enhanced }
+        let hdr_pass = enhanced.then(|| take(&mut made, "fs_enhanced"));
+        let hdr_eye_pass = None;
+        let reflection_pass = reflections.then(|| take(&mut made, "fs_vanilla_reflections"));
+        Passes {
+            pass,
+            hdr_pass,
+            hdr_eye_pass,
+            sky_mirror_pipeline,
+            reflection_pass,
+            leave_out_enhanced,
+        }
+    }
+}
+
+/// Cheap clones of existing resource handles; no pipeline compilation at desktop start.
+pub(crate) struct EyePipelineKit {
+    scene: SceneBase,
+    coronas: Coronas,
+    snow: Precip,
+    rain: Precip,
+    sky: SkyPipelineBase,
+    msaa: u32,
+}
+
+impl EyePipelineKit {
+    pub(crate) fn new(kit: &PassKit<'_>) -> Self {
+        Self {
+            scene: kit.scene.clone(),
+            coronas: kit.coronas.clone(),
+            snow: kit.snow.clone(),
+            rain: kit.rain.clone(),
+            sky: kit.sky.clone(),
+            msaa: kit.msaa,
+        }
+    }
+
+    pub(crate) fn build(self, device: &wgpu::Device) -> (PassPipelines, [wgpu::RenderPipeline; 6]) {
+        let pass = PassKit {
+            device,
+            scene: &self.scene,
+            coronas: &self.coronas,
+            snow: &self.snow,
+            rain: &self.rain,
+            sky: &self.sky,
+            msaa: self.msaa,
+        }
+        .build_eye();
+        let prefill = super::scene::eye_prepass(device, &self.scene, self.msaa);
+        (pass, prefill)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_apples_enhanced_plain_slots_share_a_compiled_one() {
+        let cut_out = (PIPE_ALPHA_TEST * 16 + PIPE_PLAIN) as usize;
+        assert_eq!(
+            own_shader(cut_out, true, "fs_enhanced"),
+            !cfg!(target_vendor = "apple")
+        );
+        assert!(own_shader(cut_out, true, "fs_main"));
+        assert_eq!(
+            own_shader(PIPE_PLAIN as usize, true, "fs_enhanced"),
+            !cfg!(target_vendor = "apple")
+        );
+        assert!(own_shader(
+            (PIPE_PLAIN | PIPE_DIRT) as usize,
+            true,
+            "fs_enhanced"
+        ));
+        assert!(own_shader(SceneBase::twin_of(cut_out), true, "fs_enhanced"));
     }
 }

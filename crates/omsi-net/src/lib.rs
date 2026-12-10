@@ -30,10 +30,13 @@
 //! HELLO|<proto>|<session or ->|<name>|<bus>|<map>|<date>|<time>|<weather>|<season>|<nonce>|<challenge>|<proof>|<hardware id>
 //!                                                client → host (every second until answered; the last
 //!                                                three are empty unless the host challenged the move of
-//!                                                an address, and a host before the hardware id ignores it)
+//!                                                an address; the hardware id is empty until the host's
+//!                                                REALM came, `-` when the player does not send one)
 //! WELCOME|<proto>|<id>|<session>|<host name>|<map>|<date>|<time>|<weather>|<season>|<players>|<secret>|<nonce>
 //!                                                host → client
 //! CHALLENGE|<challenge>                          host → client (a known nonce from a new address)
+//! REALM|<realm>                                  host → client (a hello with an empty hardware id): the
+//!                                                key the client makes this host's own identifier with
 //! REJECT|<proto>|<reason>                        host → client
 //! DISCOVER|<proto>                               broadcast, client → any host
 //! HERE|<proto>|<host name>|<session>|<map>|<players>
@@ -90,29 +93,34 @@ mod admission;
 pub use admission::source_ip;
 mod paths;
 pub use paths::{human_path, vehicle_path};
+mod hardware_id;
 mod join_target;
-pub use join_target::{describe_join, parse_join, JoinTarget};
+pub use hardware_id::*;
+pub use join_target::{JoinTarget, describe_join, parse_join};
 pub mod addrs;
 pub mod bridge;
+mod traffic_net;
+pub mod traffic_table;
 pub mod wire;
 pub mod world;
-pub mod traffic_table;
-mod traffic_net;
 pub use traffic_net::TrafficNetStats;
-pub mod vars;
-pub mod var_schema;
-pub mod scripttex;
 pub mod ai_context;
+pub mod freetex;
+pub mod scripttex;
 pub mod sounds;
+pub mod var_schema;
+pub mod vars;
 pub mod voice_net;
 pub use voice_net::{VoiceIn, VoicePolicy};
+mod discovery;
+mod host_ports;
+pub mod hostkey;
+pub mod official;
+pub mod remote_text;
+pub mod tunnel;
 pub mod ws;
 pub mod ws_api;
 mod ws_http;
-pub mod tunnel;
-pub mod official;
-pub mod hostkey;
-pub mod remote_text;
 pub use remote_text::is_fingerprint;
 
 use std::cell::Cell;
@@ -145,7 +153,12 @@ pub use wire::{
 /// 14: session-bound variable/schema/sound packets and acknowledged long strings.
 /// 15: the AI traffic as a table of rows under ids (`traffic_table`: `TRAF` datagrams the
 /// client acknowledges with `TACK`), no longer cars in `WORLD` or `DESC|c|…`.
-pub const PROTOCOL: u32 = 15;
+/// 16: `REALM`: the hardware identifier is made for each host owner, not the same everywhere.
+/// 17: the timetable buses' fleet number, plate and depot file in `TRAF` (`meta numbers`): a
+/// game of 16 drew the map's buses without numbers and with another depot's signs.
+/// 18: the AI script context pages only the static trip; `schedule_active` rides in the
+/// header, so a timetable bus's context no longer restarts while it runs (#3957).
+pub const PROTOCOL: u32 = 18;
 /// (omsi-plugin's `MULTIPLAYER_PORTS` keeps `omsi.send` off this one and the `PORT_RANGE` after it.)
 pub const DEFAULT_PORT: u16 = 27015;
 /// Ports a host tries after the default one when that is taken (a second session on the
@@ -177,7 +190,7 @@ pub const INFO_MIN_GAP: f32 = 0.25;
 /// Seconds between two CLOCK messages of the host.
 pub const CLOCK_EVERY: f32 = 5.0;
 /// At most this many other players: a host turns away the next one, a client ignores more.
-pub const MAX_PEERS: usize = 32;
+pub const MAX_PEERS: usize = 64;
 /// At most this many players may be loading at the same time (joined, no state yet).
 pub const MAX_JOINING: usize = 8;
 /// How far around the requested spawn a host lists the vehicles standing there (m).
@@ -196,14 +209,26 @@ const STATE_RATE: (f32, f32) = (40.0, 40.0);
 // Variable deltas, key frames and long-string fragments use at most 32 datagrams/s. They must not
 // consume the pose/world budget (otherwise normal driving drops recovery slices).
 const VAR_RATE: (f32, f32) = (60.0, 60.0);
+// The coupled cars' own variables have a budget of their own, so a train's cars cannot
+// starve the leading vehicle's.
+const CAR_VAR_RATE: (f32, f32) = (60.0, 60.0);
 // Animation snapshots must not consume recovery/string or movement budgets. The
 // burst fits every possible u16-indexed animation input, split across datagrams.
 const ANIMATION_RATE: (f32, f32) = (25.0, 320.0);
 const TEXTURE_RATE: (f32, f32) = (2048.0, 2048.0);
 const SOUND_RATE: (f32, f32) = (512.0, 2048.0);
+// Sound acknowledgements (36-byte headers) have their own bucket: one dropped made its event be
+// sent again past SOUND_RATE, but the host relays them, so they are not unlimited either.
+const SOUND_ACK_RATE: (f32, f32) = (2048.0, 8192.0);
 use voice_net::VOICE_RATE;
 const MESSAGE_RATE: (f32, f32) = (10.0, 20.0);
 const CHAT_RATE: (f32, f32) = (1.0, 3.0);
+mod join_queue;
+mod parked;
+mod receive_budget;
+mod receive_world;
+pub use join_queue::LOADING_ALIVE;
+pub use parked::{FIRST_PARKED_ID, is_parked};
 // ---------------------------------------------------------------------------------------
 // session codes
 
@@ -413,7 +438,10 @@ impl SessionCode {
             let mut v = 0usize;
             for k in 0..5 {
                 let bit = i * 5 + k;
-                let b = bytes.get(bit / 8).map(|x| (x >> (7 - bit % 8)) & 1).unwrap_or(0);
+                let b = bytes
+                    .get(bit / 8)
+                    .map(|x| (x >> (7 - bit % 8)) & 1)
+                    .unwrap_or(0);
                 v = (v << 1) | b as usize;
             }
             chars.push(ALPHABET[v] as char);
@@ -436,13 +464,20 @@ impl SessionCode {
         }
         lengths
             .into_iter()
-            .find(|&l| l < s.len() && l.div_ceil(4) * 4 == s.len() && s.as_bytes()[l..].iter().all(|c| *c == ALPHABET[0]))
+            .find(|&l| {
+                l < s.len()
+                    && l.div_ceil(4) * 4 == s.len()
+                    && s.as_bytes()[l..].iter().all(|c| *c == ALPHABET[0])
+            })
             .map(|l| &s[..l])
     }
 
     /// The lengths a code is written with (its last group filled to four).
     fn written_lengths() -> Vec<usize> {
-        Self::valid_lengths().into_iter().map(|l| l.div_ceil(4) * 4).collect()
+        Self::valid_lengths()
+            .into_iter()
+            .map(|l| l.div_ceil(4) * 4)
+            .collect()
     }
 
     /// The code lengths (characters after `OMSI-`) that exist: one address, or two to
@@ -487,11 +522,16 @@ impl SessionCode {
                 Some(v) => v,
                 None if matches!(c, b'0' | b'O' | b'1' | b'I') => {
                     return Err(format!(
-                    "'{}' never appears in a session code - check the character that looks like it",
-                    c as char
-                ))
+                        "the character '{}' never appears in a session code - check the character that looks like it",
+                        c as char
+                    ));
                 }
-                None => return Err(format!("'{}' is not part of a session code", c as char)),
+                None => {
+                    return Err(format!(
+                        "the character '{}' is not part of a session code",
+                        c as char
+                    ));
+                }
             };
             for k in (0..5).rev() {
                 bits.push(((v >> k) & 1) as u8);
@@ -600,23 +640,6 @@ fn parse_session_hex(s: &str) -> Option<u64> {
     u64::from_str_radix(s.trim(), 16).ok()
 }
 
-/// This machine's hardware identifier as the game sends it in its hello (see `omsi-lan`'s
-/// `bans::local_hardware_id`): set once at the start, read by every session made after.
-static HARDWARE_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// Tell the sessions this machine's hardware identifier (32 lower-case hex digits; anything
-/// else is ignored).
-pub fn set_hardware_id(id: &str) {
-    if is_hardware_id(id) {
-        let _ = HARDWARE_ID.set(id.to_string());
-    }
-}
-
-/// A hardware identifier as it goes over the wire: 128 bits in 32 lower-case hex digits.
-pub fn is_hardware_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// A fresh random 48-bit session id (the hasher's per-process random keys, the clock and
 /// the process id - no dependency needed for this).
 pub fn random_session_id() -> u64 {
@@ -630,11 +653,7 @@ pub fn random_session_id() -> u64 {
     );
     h.write_u32(std::process::id());
     let v = h.finish() & 0xFFFF_FFFF_FFFF;
-    if v == 0 {
-        1
-    } else {
-        v
-    }
+    if v == 0 { 1 } else { v }
 }
 
 /// The addresses a session code carries: those of this machine another player can reach
@@ -660,124 +679,6 @@ pub fn lan_ipv4() -> Ipv4Addr {
 
 // ---------------------------------------------------------------------------------------
 // messages
-
-/// What the world of a player looks like: a joining client takes the host's.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct WorldInfo {
-    /// Map file relative to the game root (`maps/Grundorf/global.cfg`).
-    pub map: String,
-    /// YYYY-MM-DD.
-    pub date: String,
-    /// Seconds since midnight.
-    pub time: f64,
-    /// Weather file, empty for the map's default.
-    pub weather: String,
-    /// The season the player chose (`spring`, `summer`, `autumn`, `winter`), with its
-    /// phase when not the middle (`autumn-late`, `spring-early`: an older version reads
-    /// no season in that and goes by the date, which is the host's phase date), empty
-    /// when the date decides as in OMSI.
-    pub season: String,
-}
-
-impl WorldInfo {
-    fn from_fields(parts: &[&str], first: usize) -> WorldInfo {
-        let time = field(parts, first + 2)
-            .parse::<f64>()
-            .ok()
-            .filter(|t| t.is_finite())
-            .map(|t| t.rem_euclid(86400.0))
-            .unwrap_or(0.0);
-        WorldInfo {
-            map: clean_text(field(parts, first), 260),
-            date: clean_date(field(parts, first + 1)),
-            time,
-            weather: clean_text(field(parts, first + 3), 260),
-            season: clean_text(field(parts, first + 4), 16),
-        }
-    }
-
-    fn fields(&self) -> String {
-        format!(
-            "{}|{}|{:.2}|{}|{}",
-            clean_text(&self.map, 260),
-            clean_date(&self.date),
-            self.time,
-            clean_text(&self.weather, 260),
-            clean_text(&self.season, 16)
-        )
-    }
-}
-
-/// `YYYY-MM-DD`, or empty for anything else.
-fn clean_date(s: &str) -> String {
-    let v: Vec<&str> = s.trim().split('-').collect();
-    let ok = v.len() == 3
-        && v[0].len() == 4
-        && v.iter()
-            .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()));
-    let month_day = ok
-        && matches!(v[1].parse::<u32>(), Ok(1..=12))
-        && matches!(v[2].parse::<u32>(), Ok(1..=31));
-    if month_day {
-        s.trim().to_string()
-    } else {
-        String::new()
-    }
-}
-
-/// Where a vehicle stands and how big it is (for spawning next to it).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Footprint {
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
-    /// Degrees, clockwise from north.
-    pub heading: f32,
-    pub length: f32,
-    pub width: f32,
-}
-
-impl Footprint {
-    fn encode(&self) -> String {
-        format!(
-            "{:.2},{:.2},{:.2},{:.1},{:.1},{:.1}",
-            self.x, self.y, self.z, self.heading, self.length, self.width
-        )
-    }
-
-    fn decode(s: &str) -> Option<Footprint> {
-        let v: Vec<f64> = s
-            .split(',')
-            .map(|x| x.trim().parse::<f64>())
-            .collect::<Result<_, _>>()
-            .ok()?;
-        Self::from_numbers(&v)
-    }
-
-    /// From x, y, z, heading, length, width - finite, and of a size a vehicle can have.
-    fn from_numbers(v: &[f64]) -> Option<Footprint> {
-        if v.len() != 6
-            || v.iter().any(|x| !x.is_finite())
-            || v[0].abs() > 1.0e8
-            || v[1].abs() > 1.0e8
-            || v[2].abs() > 1.0e5
-        {
-            return None;
-        }
-        Some(Footprint {
-            x: v[0],
-            y: v[1],
-            z: v[2],
-            heading: v[3].rem_euclid(360.0) as f32,
-            length: v[4].clamp(0.0, 60.0) as f32,
-            width: v[5].clamp(0.0, 8.0) as f32,
-        })
-    }
-
-    fn distance2(&self, x: f64, y: f64) -> f64 {
-        (self.x - x).powi(2) + (self.y - y).powi(2)
-    }
-}
 
 /// Pose of a coupled section (the rear of an articulated bus).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -923,16 +824,29 @@ impl Pose {
         // the vehicle's fingerprint and height go last (an older game reads the fields it
         // knows and passes these by); their room is kept first, so long texts or pictures
         // never make an INFO too long to be taken in, nor cut what the bus is
-        let content = if is_fingerprint(&self.content) { self.content.as_str() } else { "" };
-        let tail = format!("|{content}|{:.2}", finite_or(self.height, 0.0).clamp(0.0, 10.0));
+        let content = if is_fingerprint(&self.content) {
+            self.content.as_str()
+        } else {
+            ""
+        };
+        let tail = format!(
+            "|{content}|{:.2}",
+            finite_or(self.height, 0.0).clamp(0.0, 10.0)
+        );
         // the display texts get what room is left in one datagram (long vehicle and figure
         // paths and a destination in another alphabet made an INFO too long to be taken in:
         // the others never learnt which bus the player drove)
         let room = MAX_DATAGRAM.saturating_sub(head.len() + figure.len() + 2 + tail.len());
-        let info = format!("{head}{}|{figure}", encode_texts(&self.texts, MAX_TEXTS, MAX_TEXT_LEN, room));
+        let info = format!(
+            "{head}{}|{figure}",
+            encode_texts(&self.texts, MAX_TEXTS, MAX_TEXT_LEN, room)
+        );
         // the `[matl_freetex]` pictures in what room is left
         let room = MAX_DATAGRAM.saturating_sub(info.len() + 1 + tail.len());
-        format!("{info}|{}{tail}", encode_texts(&self.freetex, MAX_FREETEX, MAX_FREETEX_LEN, room))
+        format!(
+            "{info}|{}{tail}",
+            encode_texts(&self.freetex, MAX_FREETEX, MAX_FREETEX_LEN, room)
+        )
     }
 
     /// The info fields of an `INFO` message (checked and cleaned), or None.
@@ -958,12 +872,33 @@ impl Pose {
             width: num(8, 0.0, 8.0)?,
             box_offset: num(9, -40.0, 40.0)?,
             table: u32::from_str_radix(parts[10].trim(), 16).ok()?,
-            tour: parts.get(11).map(|t| clean_text(t, MAX_FIELD)).unwrap_or_default(),
-            texts: parts.get(12).map(|t| decode_texts(t, MAX_TEXTS, MAX_TEXT_LEN)).unwrap_or_default(),
-            figure: parts.get(13).and_then(|f| human_path(f)).unwrap_or_default(),
-            freetex: parts.get(14).map(|t| remote_text::only_relative(decode_texts(t, MAX_FREETEX, MAX_FREETEX_LEN))).unwrap_or_default(),
-            content: parts.get(15).map(|c| c.trim()).filter(|c| is_fingerprint(c)).map(str::to_string).unwrap_or_default(),
-            height: parts.get(16).and_then(|h| h.trim().parse::<f32>().ok()).filter(|h| h.is_finite() && (0.0..=10.0).contains(h)).unwrap_or(0.0),
+            tour: parts
+                .get(11)
+                .map(|t| clean_text(t, MAX_FIELD))
+                .unwrap_or_default(),
+            texts: parts
+                .get(12)
+                .map(|t| decode_texts(t, MAX_TEXTS, MAX_TEXT_LEN))
+                .unwrap_or_default(),
+            figure: parts
+                .get(13)
+                .and_then(|f| human_path(f))
+                .unwrap_or_default(),
+            freetex: parts
+                .get(14)
+                .map(|t| remote_text::only_relative(decode_texts(t, MAX_FREETEX, MAX_FREETEX_LEN)))
+                .unwrap_or_default(),
+            content: parts
+                .get(15)
+                .map(|c| c.trim())
+                .filter(|c| is_fingerprint(c))
+                .map(str::to_string)
+                .unwrap_or_default(),
+            height: parts
+                .get(16)
+                .and_then(|h| h.trim().parse::<f32>().ok())
+                .filter(|h| h.is_finite() && (0.0..=10.0).contains(h))
+                .unwrap_or(0.0),
             ..Default::default()
         })
     }
@@ -1036,11 +971,7 @@ impl Pose {
 }
 
 fn finite_or(v: f32, or: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else {
-        or
-    }
+    if v.is_finite() { v } else { or }
 }
 
 /// Text from the network or for it: no field separators or control characters, no
@@ -1060,7 +991,11 @@ fn encode_texts(texts: &[String], max: usize, max_len: usize, room: usize) -> St
         .iter()
         .take(max)
         .map(|t| {
-            let t: String = t.chars().filter(|c| !c.is_control()).take(max_len).collect();
+            let t: String = t
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_len)
+                .collect();
             t.bytes().map(|b| format!("{b:02x}")).collect::<String>()
         })
         .scan(0usize, |used, h| {
@@ -1080,8 +1015,14 @@ fn decode_texts(field: &str, max: usize, max_len: usize) -> Vec<String> {
         .split(',')
         .take(max)
         .map(|h| {
-            let bytes: Vec<u8> = (0..h.len() / 2).filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect();
-            String::from_utf8_lossy(&bytes).chars().filter(|c| !c.is_control()).take(max_len).collect()
+            let bytes: Vec<u8> = (0..h.len() / 2)
+                .filter_map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok())
+                .collect();
+            String::from_utf8_lossy(&bytes)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(max_len)
+                .collect()
         })
         .collect()
 }
@@ -1175,6 +1116,9 @@ enum PeerTraffic {
     Voice,
     Tack,
     Message,
+    Chat,
+    SoundAcks,
+    CarVariables,
 }
 
 /// A token bucket: `rate` a second, at most `burst` at once.
@@ -1220,6 +1164,7 @@ pub struct Peer {
     state_at: Instant,
     states: Bucket,
     variables: Bucket,
+    car_variables: Bucket,
     animations: Bucket,
     textures: Bucket,
     sounds: Bucket,
@@ -1227,8 +1172,11 @@ pub struct Peer {
     tacks: Bucket,
     messages: Bucket,
     chat: Bucket,
+    sound_acks: Bucket,
     /// Datagrams of this player the host threw away (too many at once).
     pub dropped: u32,
+    /// Rate-limit rejections by PeerTraffic category (no payloads stored).
+    drop_counts: [u32; 11],
     /// The nonce of the player's hellos (host side).
     nonce: Option<u64>,
     secret: [u8; 16],
@@ -1252,6 +1200,12 @@ pub struct Peer {
 static CONNECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Peer {
+    /// The nonce of the player's hellos (host side): a new game at the same address has
+    /// another one.
+    pub fn nonce(&self) -> Option<u64> {
+        self.nonce
+    }
+
     fn new(addr: Option<SocketAddr>, pose: Pose) -> Peer {
         let now = Instant::now();
         Peer {
@@ -1264,6 +1218,7 @@ impl Peer {
             state_at: now,
             states: Bucket::new(STATE_RATE.1),
             variables: Bucket::new(VAR_RATE.1),
+            car_variables: Bucket::new(CAR_VAR_RATE.1),
             animations: Bucket::new(ANIMATION_RATE.1),
             textures: Bucket::new(TEXTURE_RATE.1),
             sounds: Bucket::new(SOUND_RATE.1),
@@ -1271,7 +1226,9 @@ impl Peer {
             tacks: Bucket::new(traffic_net::TACK_RATE.1),
             messages: Bucket::new(MESSAGE_RATE.1),
             chat: Bucket::new(CHAT_RATE.1),
+            sound_acks: Bucket::new(SOUND_ACK_RATE.1),
             dropped: 0,
+            drop_counts: [0; 11],
             history: std::collections::VecDeque::new(),
             nonce: None,
             secret: admission::random_bytes(),
@@ -1312,6 +1269,10 @@ pub struct LanSession {
     /// its map between two ticks does not count), and since when it lost a host it had (see
     /// `JOIN_TIMEOUT`, `RECONNECT_TIMEOUT`).
     trying: f32,
+    /// The host is currently admitting its bounded batch of loading peers.
+    waiting_for_slot: bool,
+    /// A server still loading its world: new players wait (`set_starting`).
+    starting: bool,
     lost_at: Option<Instant>,
     /// The client gave up (no answer / host lost) but keeps saying hello now and then: a
     /// welcome brings it back without restarting the game (see `reconnect`).
@@ -1342,7 +1303,14 @@ pub struct LanSession {
     /// Our own world: sent in hellos, welcomes and the host's clock messages (the game
     /// keeps its time up to date with `set_clock`).
     pub world: WorldInfo,
+    /// The world when this session began, never changed by the game: the host's join-time
+    /// snapshot for the plugin session view (a client reads the host's welcome instead).
+    join_world: WorldInfo,
     peers: HashMap<u32, Peer>,
+    max_peers: usize,
+    /// FIFO admission for joiners beyond the eight parallel loading slots.
+    /// Each candidate must keep retrying HELLO or the reservation expires.
+    waiting_joins: std::collections::VecDeque<(SocketAddr, Instant)>,
     next_id: u32,
     send_acc: f32,
     hello_acc: f32,
@@ -1374,6 +1342,7 @@ pub struct LanSession {
     pending: Vec<JoinRequest>,
     /// Vehicles of the host's own world (its bus, AI traffic), for the lists it sends.
     local_footprints: Vec<Footprint>,
+    parked: parked::Parked,
     host_seen: Instant,
     host_clock: Option<HostClock>,
     events: Vec<LanEvent>,
@@ -1391,6 +1360,8 @@ pub struct LanSession {
     /// Bytes sent and received so far.
     sent: Cell<u64>,
     pub received: u64,
+    recv_budget_hits: u32,
+    recv_budget_last_log: Option<Instant>,
     /// The shared world (see `world`): frames, descriptions and handed-over passengers
     /// the host sent (client), and what the clients asked for (host).
     world_in: Vec<(Instant, world::WorldFrame)>,
@@ -1404,8 +1375,13 @@ pub struct LanSession {
     schemas_in: Vec<vars::VarsIn>,
     vars_in: Vec<vars::VarsIn>,
     var_receiver: vars::VarReceiver,
+    /// The coupled cars' own variables (`vars::CAR_VARS_MAGIC`), ours out and theirs in.
+    car_sender: vars::VarSender,
+    car_receiver: vars::VarReceiver,
+    cars_in: Vec<vars::VarsIn>,
     ai_context_in: Vec<Vec<u8>>,
     script_textures: scripttex::Sync,
+    freetex_packets: Vec<Vec<u8>>,
     sounds: sounds::Sync,
     /// Voice chat (`voice_net`): what the session allows, the players an administrator
     /// silenced (host), the frames that came in, and where we are.
@@ -1439,6 +1415,7 @@ pub struct LanSession {
     /// The code as a bridge over the internet (see `bridge`): STUN, UPnP, the rendezvous.
     bridge: Option<bridge::Bridge>,
     host_key: Option<std::sync::Arc<hostkey::HostKey>>,
+    host_mods: Option<std::net::TcpListener>,
     /// Players who went lately (host): (nonce, name, id, when). One who comes back soon
     /// keeps their number and is "back", not a newcomer.
     gone_lately: Vec<(Option<u64>, String, u32, Instant)>,
@@ -1451,8 +1428,11 @@ pub struct LanSession {
     hw_required: bool,
     /// The revision of the ban lists this session was last given (kept by `omsi-lan`'s `bans`).
     pub hw_ban_revision: u64,
-    /// This game's hardware identifier, sent in its hellos (`set_hardware_id`).
+    /// This game's identifier for the host it joins (`host_hardware_id`), once its `REALM` came.
     pub hardware_id: Option<String>,
+    hardware_base: Option<String>,
+    realm_answered: bool,
+    ban_realm: Option<String>,
     /// Commands for this game (`command`): (from, text).
     commands: Vec<(u32, String)>,
     /// How fast the session's clock runs (the host's time speed; a client: the host's as
@@ -1478,9 +1458,12 @@ impl LanSession {
             host: None,
             candidates: Vec::new(),
             trying: 0.0,
+            waiting_for_slot: false,
+            starting: false,
             lost_at: None,
             timed_out: false,
-            join_timeout: omsi_cfg::flags::OMSI_LAN_JOIN_TIMEOUT.live_var()
+            join_timeout: omsi_cfg::flags::OMSI_LAN_JOIN_TIMEOUT
+                .live_var()
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| *v > 0.0)
@@ -1500,8 +1483,11 @@ impl LanSession {
             session: 0,
             session_required: false,
             strangers_told: false,
-            world,
+            world: world.clone(),
+            join_world: world,
             peers: HashMap::new(),
+            max_peers: MAX_PEERS,
+            waiting_joins: std::collections::VecDeque::new(),
             next_id: 2,
             send_acc: 0.0,
             hello_acc: 1.0,
@@ -1519,6 +1505,7 @@ impl LanSession {
             near: None,
             pending: Vec::new(),
             local_footprints: Vec::new(),
+            parked: Default::default(),
             host_seen: now,
             host_clock: None,
             events: Vec::new(),
@@ -1533,6 +1520,8 @@ impl LanSession {
             buf: vec![0; 8192],
             sent: Cell::new(0),
             received: 0,
+            recv_budget_hits: 0,
+            recv_budget_last_log: None,
             world_in: Vec::new(),
             traffic: Default::default(),
             var_sender: vars::VarSender::default(),
@@ -1541,6 +1530,7 @@ impl LanSession {
             schema_receiver: vars::VarReceiver::default(),
             schemas_in: Vec::new(),
             script_textures: scripttex::Sync::default(),
+            freetex_packets: Vec::new(),
             sounds: sounds::Sync::default(),
             voice_policy: VoicePolicy::default(),
             voice_muted: Default::default(),
@@ -1549,6 +1539,9 @@ impl LanSession {
             own_place: None,
             vars_in: Vec::new(),
             var_receiver: vars::VarReceiver::default(),
+            car_sender: vars::VarSender::default(),
+            car_receiver: vars::VarReceiver::default(),
+            cars_in: Vec::new(),
             ai_context_in: Vec::new(),
             descs: Vec::new(),
             wants: Vec::new(),
@@ -1563,47 +1556,19 @@ impl LanSession {
             world_received: 0,
             bridge: None,
             host_key: None,
+            host_mods: None,
             gone_lately: Vec::new(),
             banned: Vec::new(),
             hw_bans: Vec::new(),
             hw_required: false,
             hw_ban_revision: 0,
-            hardware_id: HARDWARE_ID.get().cloned(),
+            hardware_id: None,
+            hardware_base: hardware_id(),
+            realm_answered: false,
+            ban_realm: None,
             commands: Vec::new(),
             clock_speed: 1.0,
         }
-    }
-
-    /// Host a session on `port` (all interfaces). With `try_next` the next few ports are
-    /// tried when that one is taken (another session runs on this machine).
-    pub fn host(
-        port: u16,
-        name: &str,
-        world: WorldInfo,
-        try_next: bool,
-    ) -> std::io::Result<LanSession> {
-        let mut last_err = None;
-        let tries = if try_next { PORT_RANGE } else { 1 };
-        for p in port..port.saturating_add(tries) {
-            match UdpSocket::bind(("0.0.0.0", p)) {
-                Ok(socket) => {
-                    socket.set_nonblocking(true)?;
-                    socket.set_broadcast(true)?;
-                    let mut s = LanSession::new(socket, Role::Host, name, world);
-                    let key = std::sync::Arc::new(hostkey::HostKey::generate().ok_or_else(|| std::io::Error::other("no key for the session"))?);
-                    s.session = key.session();
-                    s.bridge = bridge::Bridge::start(true, s.session, Some(key.clone()), local_addrs(p), p);
-                    s.host_key = Some(key);
-                    log::info!("LAN: hosting session {} on port {p} as '{name}' (protocol {PROTOCOL}), code {}", session_hex(s.session), s.code().map(|c| c.encode()).unwrap_or_default());
-                    if p != port {
-                        log::info!("LAN: port {port} is taken (another session on this machine?), using {p}");
-                    }
-                    return Ok(s);
-                }
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| std::io::Error::other("no port")))
     }
 
     /// Join the host at one of `addrs` (tried all at once); `session` is the id from a
@@ -1662,30 +1627,48 @@ impl LanSession {
         match parse_join(target)? {
             JoinTarget::Discover => match Self::discover(DEFAULT_PORT, name, world, wait) {
                 Ok(Some(s)) => Ok(s),
-                Ok(None) => Err(format!("no host answered on the local network within {:.0} s (is a session hosted? a firewall may block UDP port {DEFAULT_PORT})", wait.as_secs_f32())),
+                Ok(None) => Err(format!(
+                    "no host answered on the local network within {:.0} s (is a session hosted? a firewall may block UDP ports {DEFAULT_PORT}-{})",
+                    wait.as_secs_f32(),
+                    DEFAULT_PORT + PORT_RANGE - 1
+                )),
                 Err(e) => Err(format!("searching the network failed: {e}")),
             },
-            JoinTarget::Direct { addrs, session, protocol } => {
+            JoinTarget::Direct {
+                addrs,
+                session,
+                protocol,
+            } => {
                 if let Some(p) = protocol {
                     if p as u32 != PROTOCOL {
-                        return Err(format!("the session code was made by a game with LAN protocol {p}, this game speaks protocol {PROTOCOL} - both players need the same version"));
+                        return Err(format!(
+                            "the session code was made by a game with LAN protocol {p}, this game speaks protocol {PROTOCOL} - both players need the same version"
+                        ));
                     }
                 }
                 // a short code: the host of that session on the local network, else
                 // wherever the relay says it is
                 if let (true, Some(id)) = (addrs.is_empty(), session) {
-                    let found = Self::discover_session(DEFAULT_PORT, Some(id), name, world.clone(), SHORT_CODE_SEARCH)
-                        .map_err(|e| format!("searching the network failed: {e}"))?;
+                    let found = Self::discover_session(
+                        DEFAULT_PORT,
+                        Some(id),
+                        name,
+                        world.clone(),
+                        SHORT_CODE_SEARCH,
+                    )
+                    .map_err(|e| format!("searching the network failed: {e}"))?;
                     if let Some(s) = found {
                         return Ok(s);
                     }
-                    let s = Self::join_addr(addrs, session, name, world).map_err(|e| format!("cannot open a network socket: {e}"))?;
+                    let s = Self::join_addr(addrs, session, name, world)
+                        .map_err(|e| format!("cannot open a network socket: {e}"))?;
                     if s.bridge.is_none() {
                         return Err("the host of this session code was not found on the local network (the relay over the internet is switched off)".into());
                     }
                     return Ok(s);
                 }
-                Self::join_addr(addrs, session, name, world).map_err(|e| format!("cannot open a network socket: {e}"))
+                Self::join_addr(addrs, session, name, world)
+                    .map_err(|e| format!("cannot open a network socket: {e}"))
             }
         }
     }
@@ -1713,24 +1696,7 @@ impl LanSession {
         socket.set_read_timeout(Some(Duration::from_millis(200)))?;
         let started = Instant::now();
         let mut buf = [0u8; 1024];
-        // the limited broadcast, the loopback (a host on this machine, on any port of its
-        // range), and this machine's own subnet broadcast (macOS does not always route
-        // 255.255.255.255)
-        let mut targets: Vec<SocketAddr> = vec![SocketAddr::from(([255, 255, 255, 255], port))];
-        for p in port..port.saturating_add(PORT_RANGE) {
-            targets.push(SocketAddr::from(([127, 0, 0, 1], p)));
-        }
-        // every subnet of this machine (a Hamachi or ZeroTier network carries broadcasts too)
-        for a in addrs::joinable_addresses() {
-            let b = a.broadcast.unwrap_or_else(|| {
-                let o = a.ip.octets();
-                Ipv4Addr::new(o[0], o[1], o[2], 255)
-            });
-            let t = SocketAddr::from((b, port));
-            if !targets.contains(&t) {
-                targets.push(t);
-            }
-        }
+        let targets = discovery::targets(port, addrs::joinable_addresses());
         let msg = format!("DISCOVER|{PROTOCOL}");
         while started.elapsed() < wait {
             for t in &targets {
@@ -1741,7 +1707,10 @@ impl LanSession {
                 let parts: Vec<&str> = text.split('|').collect();
                 if parts[0] == "HERE" {
                     if field(&parts, 1).parse::<u32>().ok() != Some(PROTOCOL) {
-                        log::warn!("LAN: host at {from} speaks protocol {} (we speak {PROTOCOL}); skipping it", clean_text(field(&parts, 1), 8));
+                        log::warn!(
+                            "LAN: host at {from} speaks protocol {} (we speak {PROTOCOL}); skipping it",
+                            clean_text(field(&parts, 1), 8)
+                        );
                         continue;
                     }
                     log::info!(
@@ -1791,11 +1760,13 @@ impl LanSession {
 
     /// Everybody else as we know them.
     pub fn peers(&self) -> impl Iterator<Item = &Peer> {
-        self.peers.values()
+        self.peers
+            .values()
+            .filter(|p| !self.parked.hidden.contains(&p.pose.id))
     }
 
     pub fn peer_count(&self) -> usize {
-        self.peers.len()
+        self.peers.keys().filter(|id| !is_parked(**id)).count()
     }
 
     /// Bytes sent so far.
@@ -1828,6 +1799,14 @@ impl LanSession {
         self.world.time = time;
     }
 
+    /// Host: cap remote players independently of the protocol's hard ceiling.
+    /// Dedicated servers use server.cfg's max_players; reconnects of existing peers remain allowed.
+    pub fn set_peer_limit(&mut self, players: usize) {
+        if self.role == Role::Host {
+            self.max_peers = players.clamp(1, MAX_PEERS);
+        }
+    }
+
     /// Our world after the game took over the host's (a client): only what still differs
     /// is warned about.
     pub fn set_world(&mut self, world: WorldInfo) {
@@ -1835,6 +1814,12 @@ impl LanSession {
         if let Some(w) = self.welcome.as_ref().map(|w| w.world.clone()) {
             self.compare_worlds(&w);
         }
+    }
+
+    /// The world when this session began, kept for the host's join-time plugin view:
+    /// unlike `world`, weather and date changes do not alter it.
+    pub fn join_world(&self) -> &WorldInfo {
+        &self.join_world
     }
 
     /// Chat lines and notices since the last call.
@@ -1869,6 +1854,7 @@ impl LanSession {
     pub fn answer_joins(&mut self) {
         for req in std::mem::take(&mut self.pending) {
             let mut near: Vec<Footprint> = self.local_footprints.clone();
+            near.extend(self.parked.footprints());
             for (pid, p) in &self.peers {
                 if *pid != req.id && p.has_pose && p.has_info && p.pose.has_vehicle() {
                     near.push(p.pose.footprint());
@@ -1925,7 +1911,10 @@ impl LanSession {
     }
 
     fn on_command(&mut self, parts: &[&str], from: SocketAddr) {
-        let (Some(sender), Some(to)) = (field(parts, 1).parse::<u32>().ok(), field(parts, 2).parse::<u32>().ok()) else {
+        let (Some(sender), Some(to)) = (
+            field(parts, 1).parse::<u32>().ok(),
+            field(parts, 2).parse::<u32>().ok(),
+        ) else {
             return;
         };
         let text = clean_text(field(parts, 3), MAX_CHAT);
@@ -1935,7 +1924,10 @@ impl LanSession {
         match self.role {
             Role::Host => {
                 // only from the player it says, at their address
-                if self.checked_peer(sender, from, MESSAGE_RATE, PeerTraffic::Message).is_none() {
+                if self
+                    .checked_peer(sender, from, MESSAGE_RATE, PeerTraffic::Message)
+                    .is_none()
+                {
                     return;
                 }
                 if to == self.my_id {
@@ -1958,13 +1950,19 @@ impl LanSession {
         if self.role != Role::Host {
             return;
         }
-        let Some(p) = self.peers.remove(&id) else { return };
+        let Some(p) = self.peers.remove(&id) else {
+            return;
+        };
         let reason = clean_text(reason, 200);
         if let Some(a) = p.addr {
             self.send(format!("KICK|{reason}").as_bytes(), a);
         }
         if ban {
-            self.banned.push(admission::Ban { nonce: p.nonce, ip: p.addr.and_then(admission::source_ip), why: reason.clone() });
+            self.banned.push(admission::Ban {
+                nonce: p.nonce,
+                ip: p.addr.and_then(admission::source_ip),
+                why: reason.clone(),
+            });
         }
         self.broadcast(format!("BYE|{id}").as_bytes(), None);
         self.notice(format!("{} was sent away by the host", p.label()), None);
@@ -1973,16 +1971,34 @@ impl LanSession {
     /// Host: the hardware bans the door holds (identifier, reason), replacing the list; a
     /// player already here whose identifier is on it is sent away at once.
     pub fn set_hardware_bans(&mut self, bans: Vec<(String, String)>) {
-        let bans: Vec<(String, String)> = bans.into_iter().filter(|b| is_hardware_id(&b.0)).collect();
+        let bans: Vec<(String, String)> =
+            bans.into_iter().filter(|b| is_hardware_id(&b.0)).collect();
         let here: Vec<(u32, String)> = self
             .peers
             .iter()
-            .filter_map(|(id, p)| p.hwid.as_ref().and_then(|h| bans.iter().find(|b| &b.0 == h)).map(|b| (*id, b.1.clone())))
+            .filter_map(|(id, p)| {
+                p.hwid
+                    .as_ref()
+                    .and_then(|h| bans.iter().find(|b| &b.0 == h))
+                    .map(|b| (*id, b.1.clone()))
+            })
             .collect();
         self.hw_bans = bans;
         for (id, why) in here {
-            self.kick(id, &if why.is_empty() { "you are banned from this session".to_string() } else { format!("you are banned from this session: {why}") }, false);
+            self.kick(
+                id,
+                &if why.is_empty() {
+                    "you are banned from this session".to_string()
+                } else {
+                    format!("you are banned from this session (reason: {why})")
+                },
+                false,
+            );
         }
+    }
+
+    pub fn set_ban_realm(&mut self, realm: &str) {
+        self.ban_realm = Some(realm.to_string()).filter(|r| is_hardware_id(r));
     }
 
     /// Host: whether a hello without a hardware identifier is turned away.
@@ -2009,7 +2025,11 @@ impl LanSession {
             return Err("only the host speaks to one player".into());
         }
         let name = clean_text(name, MAX_NAME);
-        let addr = self.peers.get(&to).and_then(|p| p.addr).ok_or_else(|| format!("no player {to}"))?;
+        let addr = self
+            .peers
+            .get(&to)
+            .and_then(|p| p.addr)
+            .ok_or_else(|| format!("no player {to}"))?;
         self.send(format!("SAY|{}|{name}|{text}", self.my_id).as_bytes(), addr);
         log::info!("LAN chat to {to} <{name}> {text}");
         Ok(())
@@ -2068,7 +2088,9 @@ impl LanSession {
 
     /// The moment of this frame on our clock (ms), for stamping what is sent of it.
     pub fn stamp_ms(&self) -> u32 {
-        self.frame_ms.map(|m| m.max(0.0) as u32).unwrap_or_else(|| self.world_ms())
+        self.frame_ms
+            .map(|m| m.max(0.0) as u32)
+            .unwrap_or_else(|| self.world_ms())
     }
 
     /// The address of player `id` (host).
@@ -2099,7 +2121,8 @@ impl LanSession {
         if let Some(to) = self.peer_addr(id).filter(|_| self.role == Role::Host) {
             let text = desc.encode();
             self.send(text.as_bytes(), to);
-            self.world_sent.set(self.world_sent.get() + text.len() as u64);
+            self.world_sent
+                .set(self.world_sent.get() + text.len() as u64);
         }
     }
 
@@ -2132,7 +2155,8 @@ impl LanSession {
         {
             let text = desc.encode();
             self.send(text.as_bytes(), h);
-            self.world_sent.set(self.world_sent.get() + text.len() as u64);
+            self.world_sent
+                .set(self.world_sent.get() + text.len() as u64);
         }
     }
 
@@ -2162,7 +2186,10 @@ impl LanSession {
         if let (Role::Client, Some(h), true) = (self.role, self.host, self.connected) {
             for chunk in people.chunks(64) {
                 let ids: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
-                self.send(format!("CLAIM|{}|{}", self.my_id, ids.join(",")).as_bytes(), h);
+                self.send(
+                    format!("CLAIM|{}|{}", self.my_id, ids.join(",")).as_bytes(),
+                    h,
+                );
             }
         }
     }
@@ -2246,22 +2273,40 @@ impl LanSession {
             self.world.fields(),
             self.nonce
         );
+        let hw = match (&self.hardware_id, self.realm_answered) {
+            (Some(h), _) => h.as_str(),
+            (None, true) => "-",
+            (None, false) => "",
+        };
         if let (Some(secret), Some(c)) = (self.rebind_secret, self.answer) {
             msg.push_str(&format!("|{c:016x}|{:016x}", admission::proof(&secret, c)));
-        } else if self.hardware_id.is_some() {
+        } else {
             msg.push_str("||");
         }
         // (after the rebind proof; a host before the identifier ignores a field it does not know)
-        if let Some(hw) = &self.hardware_id {
-            msg.push_str(&format!("|{hw}"));
-        }
+        msg.push_str(&format!("|{hw}|wait-v1"));
         for h in to {
             self.send(msg.as_bytes(), h);
         }
     }
 
+    fn on_realm(&mut self, parts: &[&str]) {
+        let realm = field(parts, 1).trim();
+        if is_hardware_id(realm) {
+            self.hardware_id = self
+                .hardware_base
+                .as_deref()
+                .map(|m| host_hardware_id(m, realm));
+        }
+        self.realm_answered = true;
+        self.hello_acc = self.hello_acc.max(1.0);
+    }
+
     fn on_challenge(&mut self, parts: &[&str]) {
-        if let (Some(_), Ok(c)) = (self.rebind_secret, u64::from_str_radix(field(parts, 1).trim(), 16)) {
+        if let (Some(_), Ok(c)) = (
+            self.rebind_secret,
+            u64::from_str_radix(field(parts, 1).trim(), 16),
+        ) {
             self.answer = Some(c);
             if self.connected {
                 self.confirm = true;
@@ -2357,7 +2402,8 @@ impl LanSession {
         }
         if self.role == Role::Client
             && !self.connected
-            && (self.rejected.is_none() && self.hello_acc >= 1.0
+            && (self.rejected.is_none()
+                && self.hello_acc >= (if self.waiting_for_slot { 2.0 } else { 1.0 })
                 || self.timed_out && self.hello_acc >= 5.0)
         {
             self.hello_acc = 0.0;
@@ -2377,6 +2423,7 @@ impl LanSession {
         self.sounds.retain_peers(&peers);
         self.var_receiver.retain_peers(&peers);
         self.schema_receiver.retain_peers(&peers);
+        self.car_receiver.retain_peers(&peers);
         if self.connected {
             for packet in self.sounds.tick(PROTOCOL as u8, self.my_id, dt) {
                 self.route_sound(&packet);
@@ -2404,9 +2451,26 @@ impl LanSession {
             let Some(p) = self.peers.remove(&id) else {
                 continue;
             };
-            log::info!("LAN: player {id} timed out");
+            log::warn!(
+                "LAN: player {id} timed out after {:.1} s without an accepted datagram (loading={}, rate-limited total={}, state={}, variables={}, animations={}, textures={}, sounds={}, voice={}, tack={}, messages={}, chat={}, sound acks={}, car variables={})",
+                now.duration_since(p.last_seen).as_secs_f32(),
+                !p.has_pose,
+                p.dropped,
+                p.drop_counts[0],
+                p.drop_counts[1],
+                p.drop_counts[2],
+                p.drop_counts[3],
+                p.drop_counts[4],
+                p.drop_counts[5],
+                p.drop_counts[6],
+                p.drop_counts[7],
+                p.drop_counts[8],
+                p.drop_counts[9],
+                p.drop_counts[10]
+            );
             gone.push(id);
-            self.gone_lately.push((p.nonce, p.pose.name.clone(), id, now));
+            self.gone_lately
+                .push((p.nonce, p.pose.name.clone(), id, now));
             if self.role == Role::Host {
                 self.broadcast(format!("BYE|{id}").as_bytes(), None);
                 self.notice(format!("{} lost the connection", p.label()), None);
@@ -2416,7 +2480,10 @@ impl LanSession {
             && self.connected
             && now.duration_since(self.host_seen) > self.timeout
         {
-            log::warn!("LAN: the host has gone quiet; trying to reach it again");
+            log::warn!(
+                "LAN: the host has gone quiet for {:.1} s; trying to reach it again",
+                now.duration_since(self.host_seen).as_secs_f32()
+            );
             self.events.push(LanEvent::Notice(
                 "the host has gone quiet; trying to reach it again".into(),
             ));
@@ -2424,6 +2491,7 @@ impl LanSession {
             self.lost_at = Some(now);
         }
         self.check_join_timeout();
+        self.hide_far_parked(mine);
         gone
     }
 
@@ -2434,7 +2502,11 @@ impl LanSession {
             return;
         }
         let why = match (self.welcome.is_some(), self.lost_at) {
-            (false, _) if self.trying >= self.join_timeout.as_secs_f32() => {
+            (false, _)
+                if self.trying
+                    >= self.join_timeout.as_secs_f32()
+                        + (if self.waiting_for_slot { 300.0 } else { 0.0 }) =>
+            {
                 self.no_answer(self.join_timeout)
             }
             (true, Some(at)) if at.elapsed() >= RECONNECT_TIMEOUT => format!(
@@ -2480,25 +2552,52 @@ impl LanSession {
             self.host = None;
         }
         log::info!("LAN: reconnecting");
-        self.events.push(LanEvent::Notice("reconnecting ...".into()));
+        self.events
+            .push(LanEvent::Notice("reconnecting ...".into()));
         true
     }
 
     /// Why nobody may have answered, for the player.
     fn no_answer(&self, after: Duration) -> String {
         let tried: Vec<String> = self.candidates.iter().map(|a| a.to_string()).collect();
-        let port = self.candidates.first().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
-        if self.refused >= 2 && self.candidates.len() == 1 {
+        let mut ports: Vec<_> = self.candidates.iter().map(|a| a.port()).collect();
+        if ports.is_empty() {
+            ports.push(DEFAULT_PORT);
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        let first = ports[0];
+        let last = ports[ports.len() - 1];
+        let ports = if first == last {
+            format!("port {first}")
+        } else if usize::from(last - first) + 1 == ports.len() {
+            format!("ports {first}-{last}")
+        } else {
+            format!(
+                "ports {}",
+                ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let one_machine = self.candidates.first().is_some_and(|first| {
+            self.candidates
+                .iter()
+                .all(|candidate| candidate.ip() == first.ip())
+        });
+        if self.refused >= 2 && one_machine {
             return format!(
-                "{} answers, but no session runs on port {port} there - check the port, or whether the host has started its game",
+                "the address {} answers, but no session runs on {ports} there - check the port, or whether the host has started its game",
                 self.candidates[0].ip()
             );
         }
         if let Some(r) = self.other_reject.as_ref() {
-            return format!("the host did not answer; {r}");
+            return format!("the host did not answer (another computer did: {r})");
         }
         format!(
-            "no answer from {} within {:.0} s. Is the session still running, and was the whole code copied? The host's firewall must let the game receive UDP on port {port} (on Windows allow it for public networks too). If both of you are behind a mobile or carrier network that changes the port for every connection, the way cannot be opened: the host can forward UDP port {port} on the router, or you both use a VPN",
+            "no answer from {} within {:.0} s. Is the session still running, and was the whole code copied? The host's firewall must let the game receive UDP on {ports} (on Windows allow it for public networks too). If both of you are behind a mobile or carrier network that changes the port for every connection, the way cannot be opened: the host can forward UDP {ports} on the router, or you both use a VPN",
             tried.join(" or "),
             after.as_secs_f32()
         )
@@ -2551,7 +2650,8 @@ impl LanSession {
         // Sent when it changes, but no more often than INFO_MIN_GAP: a roller blind turning
         // through its numbers or a pilot screen changes the `[matl_freetex]` pictures many
         // times a second, and the host took ten messages a second and dropped the rest.
-        if (info != self.last_info && self.info_acc >= INFO_MIN_GAP) || self.info_acc >= INFO_EVERY {
+        if (info != self.last_info && self.info_acc >= INFO_MIN_GAP) || self.info_acc >= INFO_EVERY
+        {
             self.info_acc = 0.0;
             match self.role {
                 Role::Host => self.broadcast(info.as_bytes(), None),
@@ -2565,7 +2665,10 @@ impl LanSession {
         }
         if self.role == Role::Host && self.clock_acc >= CLOCK_EVERY {
             self.clock_acc = 0.0;
-            self.broadcast(format!("CLOCK|{}|{}", self.world.fields(), self.clock_speed).as_bytes(), None);
+            self.broadcast(
+                format!("CLOCK|{}|{}", self.world.fields(), self.clock_speed).as_bytes(),
+                None,
+            );
         }
         if let (Role::Client, Some(at), None, Some(h)) =
             (self.role, self.place, self.near.as_ref(), self.host)
@@ -2585,7 +2688,12 @@ impl LanSession {
     }
 
     fn receive(&mut self, gone: &mut Vec<u32>) {
+        let started = Instant::now();
+        let mut packets = 0usize;
         loop {
+            if self.receive_budget_yield(packets, started) {
+                break;
+            }
             let (n, from) = match self.socket.recv_from(&mut self.buf) {
                 Ok(x) => x,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -2599,6 +2707,7 @@ impl LanSession {
                 }
                 Err(_) => break,
             };
+            packets += 1;
             self.received += n as u64;
             // the bridge's own datagrams (a STUN answer, a punch): not the game's
             if bridge::is_bridge_packet(&self.buf[..n]) {
@@ -2631,12 +2740,23 @@ impl LanSession {
             if data[0] == 0xEA {
                 let expected = match self.role {
                     Role::Client => self.rebind_secret,
-                    Role::Host => self.peers.values().find(|p| p.addr == Some(from)).map(|p| p.secret),
+                    Role::Host => self
+                        .peers
+                        .values()
+                        .find(|p| p.addr == Some(from))
+                        .map(|p| p.secret),
                 };
-                if expected.is_none() || data.get(1..17) != expected.as_ref().map(|s| s.as_slice()) { continue; }
+                if expected.is_none() || data.get(1..17) != expected.as_ref().map(|s| s.as_slice())
+                {
+                    continue;
+                }
                 data.drain(..17);
-                if !session_sync::session_bound(&data) { continue; }
-            } else if session_sync::session_bound(&data) { continue; }
+                if !session_sync::session_bound(&data) {
+                    continue;
+                }
+            } else if session_sync::session_bound(&data) {
+                continue;
+            }
             if data[0] == 0xEB {
                 self.on_string_ack(&data, from);
                 continue;
@@ -2651,36 +2771,7 @@ impl LanSession {
                 continue;
             }
             if data[0] == world::WORLD_MAGIC {
-                // a client takes the world from its host (above); a host takes the people of
-                // a client's own from that client (within its rate)
-                if self.role == Role::Host {
-                    let Some(id) = self
-                        .peers
-                        .iter()
-                        .find(|(_, p)| p.addr == Some(from))
-                        .map(|(id, _)| *id)
-                    else {
-                        continue;
-                    };
-                    if self.checked_peer(id, from, STATE_RATE, PeerTraffic::State).is_none() {
-                        continue;
-                    }
-                    if let Some(mut f) = world::decode(&data, PROTOCOL as u8) {
-                        self.world_received += n as u64;
-                        f.lights.clear();
-                        if self.world_up.len() < 256 {
-                            self.world_up.push((id, Instant::now(), f));
-                        }
-                    }
-                } else {
-                    if let Some(f) = world::decode(&data, PROTOCOL as u8) {
-                        self.world_received += n as u64;
-                        // (a game that stopped ticking does not pile them up without end)
-                        if self.world_in.len() < 256 {
-                            self.world_in.push((Instant::now(), f));
-                        }
-                    }
-                }
+                self.on_world_datagram(&data, from, n);
                 continue;
             }
             if data[0] == wire::STATE_MAGIC {
@@ -2691,14 +2782,19 @@ impl LanSession {
                 self.on_sound(&data, from);
                 continue;
             }
-            if data[0] == scripttex::MAGIC {
-                self.on_script_texture(&data, from);
+            if self.on_image_packet(&data, from) {
                 continue;
             }
             if data[0] == var_schema::MAGIC {
                 let mut packet = data.to_vec();
                 packet[0] = vars::VARS_MAGIC;
-                self.on_variable_packet(&packet, from, true);
+                self.on_variable_packet(&packet, from, session_sync::Channel::Schema);
+                continue;
+            }
+            if data[0] == vars::CAR_VARS_MAGIC {
+                let mut packet = data.to_vec();
+                packet[0] = vars::VARS_MAGIC;
+                self.on_variable_packet(&packet, from, session_sync::Channel::Cars);
                 continue;
             }
             if data[0] == vars::VARS_MAGIC {
@@ -2721,16 +2817,46 @@ impl LanSession {
                     self.send(msg.as_bytes(), from);
                 }
                 ("HELLO", Role::Host) => self.on_hello(&parts, from),
-                ("WELCOME", Role::Client) => self.on_welcome(&parts, from),
-                ("CHALLENGE", Role::Client) if self.host == Some(from) || (self.host.is_none() && self.candidates.contains(&from)) => self.on_challenge(&parts),
-                ("REJECT", Role::Client) if self.host.is_none() || Some(from) == self.host => {
+                // Ignore unexpected addresses: they must not impersonate a host or
+                // end an in-progress join by injecting a fabricated welcome.
+                ("WELCOME", Role::Client) if self.accepts_host_source(from) => {
+                    self.on_welcome(&parts, from)
+                }
+                ("CHALLENGE", Role::Client)
+                    if self.host == Some(from)
+                        || (self.host.is_none() && self.candidates.contains(&from)) =>
+                {
+                    self.on_challenge(&parts)
+                }
+                ("REALM", Role::Client)
+                    if self.host == Some(from)
+                        || (self.host.is_none() && self.candidates.contains(&from)) =>
+                {
+                    self.on_realm(&parts)
+                }
+                // Temporary server-side capacity limits are not permanent rejections.
+                ("WAIT", Role::Client)
+                    if !self.connected
+                        && field(&parts, 1).parse::<u32>().ok() == Some(PROTOCOL)
+                        && self.accepts_host_source(from) =>
+                {
+                    self.on_waiting_slot(from, field(&parts, 3) == "starting");
+                }
+                ("REJECT", Role::Client) if self.accepts_host_source(from) => {
                     let reason = clean_text(field(&parts, 2), 300);
-                    // One of several addresses tried at once may belong to another computer
-                    // (a LAN address like ours in the friend's house): its "no" is kept for
-                    // the message, but the others may still answer.
-                    if self.host.is_none() && self.candidates.len() > 1 {
+                    // Different candidate IPs may belong to different computers. Keep
+                    // trying those, but a refusal from the one machine whose ports we
+                    // are scanning is final, just like an explicit-port refusal.
+                    if self.host.is_none()
+                        && self
+                            .candidates
+                            .iter()
+                            .any(|candidate| candidate.ip() != from.ip())
+                    {
                         if self.other_reject.is_none() {
-                            log::info!("LAN: {from} turned us away ({reason}); still trying the host's other addresses");
+                            log::info!(
+                                "LAN: {from} turned us away ({reason}); still trying the host's other addresses"
+                            );
                         }
                         self.other_reject = Some(format!("{from}: {reason}"));
                         continue;
@@ -2768,7 +2894,11 @@ impl LanSession {
                 ("CLOCK", Role::Client) => {
                     let world = WorldInfo::from_fields(&parts, 1);
                     // (after the world's fields: how fast the host's clock runs)
-                    let speed = field(&parts, 6).parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0).unwrap_or(1.0);
+                    let speed = field(&parts, 6)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1000.0)
+                        .unwrap_or(1.0);
                     self.clock_speed = speed;
                     if !world.date.is_empty() {
                         self.host_clock = Some(HostClock {
@@ -2783,7 +2913,9 @@ impl LanSession {
                 ("KICK", Role::Client) => {
                     let reason = clean_text(field(&parts, 1), 200);
                     log::warn!("LAN: the host sent us away: {reason}");
-                    self.events.push(LanEvent::Notice(format!("the host sent you away: {reason}")));
+                    self.events.push(LanEvent::Notice(format!(
+                        "the host sent you away: {reason}"
+                    )));
                     self.rejected = Some(format!("the host sent you away: {reason}"));
                     self.turned_away = Some(reason);
                     self.connected = false;
@@ -2792,7 +2924,10 @@ impl LanSession {
                     let Some(id) = field(&parts, 1).parse::<u32>().ok() else {
                         continue;
                     };
-                    if self.checked_peer(id, from, MESSAGE_RATE, PeerTraffic::Message).is_none() {
+                    if self
+                        .checked_peer(id, from, MESSAGE_RATE, PeerTraffic::Message)
+                        .is_none()
+                    {
                         continue;
                     }
                     if parts[0] == "WANT" {
@@ -2820,7 +2955,10 @@ impl LanSession {
                     else {
                         continue;
                     };
-                    if self.checked_peer(id, from, MESSAGE_RATE, PeerTraffic::Message).is_none() {
+                    if self
+                        .checked_peer(id, from, MESSAGE_RATE, PeerTraffic::Message)
+                        .is_none()
+                    {
                         continue;
                     }
                     if let Some(d @ world::Desc::Person { .. }) = world::Desc::decode(&parts) {
@@ -2898,18 +3036,27 @@ impl LanSession {
         let ok = match traffic {
             PeerTraffic::State => peer.states.take(rate),
             PeerTraffic::Variables => peer.variables.take(rate),
+            PeerTraffic::CarVariables => peer.car_variables.take(rate),
             PeerTraffic::Animations => peer.animations.take(rate),
             PeerTraffic::Textures => peer.textures.take(rate),
             PeerTraffic::Sounds => peer.sounds.take(rate),
             PeerTraffic::Voice => peer.voice.take(rate),
             PeerTraffic::Tack => peer.tacks.take(rate),
             PeerTraffic::Message => peer.messages.take(rate),
+            PeerTraffic::Chat => peer.chat.take(rate),
+            PeerTraffic::SoundAcks => peer.sound_acks.take(rate),
         };
         if !ok {
-            peer.dropped += 1;
-            if peer.dropped.is_power_of_two() {
+            peer.dropped = peer.dropped.saturating_add(1);
+            let category_drops = &mut peer.drop_counts[traffic as usize];
+            *category_drops = category_drops.saturating_add(1);
+            let category_count = *category_drops;
+            if category_count.is_power_of_two() {
                 log::warn!(
-                    "LAN: player {id} sends too much; {} datagram(s) dropped so far",
+                    "LAN: player {id} exceeded {traffic:?} rate ({:.0}/s, burst {:.0}); {} {traffic:?} datagram(s) dropped, {} total",
+                    rate.0,
+                    rate.1,
+                    category_count,
                     peer.dropped
                 );
             }
@@ -2934,7 +3081,7 @@ impl LanSession {
                 None => return,
             },
             Role::Client => {
-                if !self.peers.contains_key(&id) && self.peers.len() >= MAX_PEERS {
+                if !self.peers.contains_key(&id) && !self.room_for(id) {
                     return;
                 }
                 self.peers
@@ -2980,12 +3127,13 @@ impl LanSession {
         let relay;
         {
             let peer = match self.role {
-                Role::Host => match self.checked_peer(id, from, MESSAGE_RATE, PeerTraffic::Message) {
+                Role::Host => match self.checked_peer(id, from, MESSAGE_RATE, PeerTraffic::Message)
+                {
                     Some(p) => p,
                     None => return,
                 },
                 Role::Client => {
-                    if !self.peers.contains_key(&id) && self.peers.len() >= MAX_PEERS {
+                    if !self.peers.contains_key(&id) && !self.room_for(id) {
                         return;
                     }
                     self.peers
@@ -3059,7 +3207,18 @@ impl LanSession {
             return;
         }
         if !peer.chat.take(CHAT_RATE) {
-            peer.dropped += 1;
+            peer.dropped = peer.dropped.saturating_add(1);
+            let chat_drops = &mut peer.drop_counts[PeerTraffic::Chat as usize];
+            *chat_drops = chat_drops.saturating_add(1);
+            if chat_drops.is_power_of_two() {
+                log::warn!(
+                    "LAN: player {id} exceeded Chat rate ({:.0}/s, burst {:.0}); {} Chat datagram(s) dropped, {} total",
+                    CHAT_RATE.0,
+                    CHAT_RATE.1,
+                    chat_drops,
+                    peer.dropped
+                );
+            }
             return;
         }
         let name = peer.label();
@@ -3088,8 +3247,15 @@ impl LanSession {
         }
         if let Some(p) = self.peers.remove(&id) {
             log::info!("LAN: player {id} '{}' left", p.pose.name);
+            let keep: Vec<u32> = self.peers.keys().copied().collect();
+            self.script_textures.retain_peers(&keep);
+            self.sounds.retain_peers(&keep);
+            self.var_receiver.retain_peers(&keep);
+            self.schema_receiver.retain_peers(&keep);
+            self.car_receiver.retain_peers(&keep);
             gone.push(id);
-            self.gone_lately.push((p.nonce, p.pose.name.clone(), id, Instant::now()));
+            self.gone_lately
+                .push((p.nonce, p.pose.name.clone(), id, Instant::now()));
             if self.role == Role::Host {
                 self.broadcast(text.as_bytes(), None);
                 self.notice(format!("{} left", p.label()), None);
@@ -3122,28 +3288,51 @@ impl LanSession {
                 clean_text(asked, 16),
                 session_hex(self.session)
             );
-            self.reject(from, "wrong session code: this host now runs another session - ask for the current code");
+            self.reject(
+                from,
+                "wrong session code: this host now runs another session - ask for the current code",
+            );
             return;
         }
         let bus = vehicle_path(field(parts, 4)).unwrap_or_default();
         let world = WorldInfo::from_fields(parts, 5);
         let nonce = u64::from_str_radix(field(parts, 10), 16).ok();
-        let hwid = Some(field(parts, 13)).filter(|h| is_hardware_id(h)).map(str::to_string);
-        if nonce.is_some_and(|n| self.retired_nonces.contains(&n)) { return; }
+        let hwid = Some(field(parts, 13))
+            .filter(|h| is_hardware_id(h))
+            .map(str::to_string);
+        if nonce.is_some_and(|n| self.retired_nonces.contains(&n)) {
+            return;
+        }
         // a returning client keeps its id; so does one that tried several of our addresses
         // at once, and the address its latest hello came from is the one it has chosen
         let same = |p: &Peer| p.addr == Some(from) || (nonce.is_some() && p.nonce == nonce);
+        if !self.peers.values().any(|p| same(p))
+            && self.peers.len() < self.max_peers
+            && self.defer_new_join(from, field(parts, 14) == "wait-v1")
+        {
+            return;
+        }
         let (id, here) = match self.peers.iter().find(|(_, p)| same(p)) {
             Some((id, _)) => {
                 let id = *id;
                 let by_secret = match (nonce, self.peers.get(&id)) {
-                    (Some(n), Some(p)) => self.rebind.proven(n, from, &p.secret, field(parts, 11), field(parts, 12)),
+                    (Some(n), Some(p)) => {
+                        self.rebind
+                            .proven(n, from, &p.secret, field(parts, 11), field(parts, 12))
+                    }
                     _ => false,
                 };
-                let proven = by_secret || self.peers.get(&id).is_some_and(|p| p.addr == Some(from) || !p.settled);
+                let proven = by_secret
+                    || self
+                        .peers
+                        .get(&id)
+                        .is_some_and(|p| p.addr == Some(from) || !p.settled);
                 if !proven {
                     if let Some(n) = nonce {
-                        self.send(format!("CHALLENGE|{:016x}", self.rebind.challenge(n, from)).as_bytes(), from);
+                        self.send(
+                            format!("CHALLENGE|{:016x}", self.rebind.challenge(n, from)).as_bytes(),
+                            from,
+                        );
                     }
                     return;
                 }
@@ -3158,39 +3347,76 @@ impl LanSession {
                 }
                 (id, None)
             }
-            None if self.peers.len() >= MAX_PEERS => {
-                log::warn!("LAN: '{name}' at {from} wants to join, but {MAX_PEERS} players are here already; turned away");
+            None if self.peers.len() >= self.max_peers => {
+                log::warn!(
+                    "LAN: '{name}' at {from} wants to join, but {} players are here already; turned away",
+                    self.max_peers
+                );
                 self.reject(
                     from,
-                    &format!("the session is full ({} players)", MAX_PEERS + 1),
+                    &format!("the session is full ({} players)", self.max_peers),
                 );
                 return;
             }
-            None if self.peers.values().filter(|p| !p.has_pose).count() >= MAX_JOINING => {
-                self.reject(
+            None if self.loading_now() >= MAX_JOINING => {
+                // Defensive fallback; normally the bounded FIFO above handles this.
+                self.send(format!("WAIT|{PROTOCOL}|2").as_bytes(), from);
+                return;
+            }
+            None if field(parts, 13).is_empty() && self.ban_realm.is_some() => {
+                self.send(
+                    format!("REALM|{}", self.ban_realm.as_deref().unwrap_or_default()).as_bytes(),
                     from,
-                    "the host is letting other players in - try again in a minute",
                 );
                 return;
             }
             None if self.hw_required && hwid.is_none() => {
-                self.reject(from, "this session needs the game's hardware identifier: update the game");
+                self.reject(from, "this session needs the game's identifier for bans: turn it on in the launcher's settings, or update the game");
                 return;
             }
-            None if hwid.as_deref().is_some_and(|h| self.hw_bans.iter().any(|b| b.0 == h)) => {
-                let why = self.hw_bans.iter().find(|b| Some(b.0.as_str()) == hwid.as_deref()).map(|b| b.1.clone()).unwrap_or_default();
-                log::info!("LAN: '{name}' at {from} is banned on this machine's hardware list; turned away");
-                self.reject(from, &if why.is_empty() { "you are banned from this session".to_string() } else { format!("you are banned from this session: {why}") });
+            None if hwid
+                .as_deref()
+                .is_some_and(|h| self.hw_bans.iter().any(|b| b.0 == h)) =>
+            {
+                let why = self
+                    .hw_bans
+                    .iter()
+                    .find(|b| Some(b.0.as_str()) == hwid.as_deref())
+                    .map(|b| b.1.clone())
+                    .unwrap_or_default();
+                log::info!(
+                    "LAN: '{name}' at {from} is banned on this machine's hardware list; turned away"
+                );
+                self.reject(
+                    from,
+                    &if why.is_empty() {
+                        "you are banned from this session".to_string()
+                    } else {
+                        format!("you are banned from this session (reason: {why})")
+                    },
+                );
                 return;
             }
-            None if (nonce.is_none() && !self.banned.is_empty()) || admission::banned(&self.banned, nonce, from).is_some() => {
-                let why = admission::banned(&self.banned, nonce, from).unwrap_or_default().to_string();
-                self.reject(from, &if why.is_empty() { "the host has sent you away from this session".to_string() } else { format!("the host has sent you away from this session: {why}") });
+            None if (nonce.is_none() && !self.banned.is_empty())
+                || admission::banned(&self.banned, nonce, from).is_some() =>
+            {
+                let why = admission::banned(&self.banned, nonce, from)
+                    .unwrap_or_default()
+                    .to_string();
+                self.reject(
+                    from,
+                    &if why.is_empty() {
+                        "the host has sent you away from this session".to_string()
+                    } else {
+                        format!("the host has sent you away from this session (reason: {why})")
+                    },
+                );
                 return;
             }
             None => {
                 // back after a lost connection (or a restart of the game): the number it had
-                self.gone_lately.retain(|g| g.3.elapsed() < Duration::from_secs(300));
+                self.gone_lately
+                    .retain(|g| g.3.elapsed() < Duration::from_secs(300));
                 let back = self
                     .gone_lately
                     .iter()
@@ -3202,7 +3428,11 @@ impl LanSession {
                         _ => false,
                     })
                     .map(|k| self.gone_lately.remove(k));
-                let id = match back.as_ref().map(|g| g.2).filter(|i| !self.peers.contains_key(i)) {
+                let id = match back
+                    .as_ref()
+                    .map(|g| g.2)
+                    .filter(|i| !self.peers.contains_key(i))
+                {
                     Some(i) => i,
                     None => self.fresh_id(),
                 };
@@ -3258,8 +3488,11 @@ impl LanSession {
             }
         };
         if self.peers.get(&id).is_some_and(|p| p.nonce != nonce) {
-            if let Some(old) = self.peers.get(&id).and_then(|p| p.nonce) { self.retired_nonces.insert(old); }
+            if let Some(old) = self.peers.get(&id).and_then(|p| p.nonce) {
+                self.retired_nonces.insert(old);
+            }
             self.reset_peer_sync(id);
+            self.broadcast(format!("BYE|{id}").as_bytes(), Some(id));
             let mut peer = Peer::new(Some(from), Pose::placeholder(id, &name, &bus));
             peer.nonce = nonce;
             peer.hwid = hwid.clone();
@@ -3279,21 +3512,6 @@ impl LanSession {
                 format!("NOTE|In this session: {}", clean_text(&here, 200)).as_bytes(),
                 from,
             );
-        }
-    }
-
-    /// The next player id nobody has (2 … 65535; the host is 1).
-    fn fresh_id(&mut self) -> u32 {
-        loop {
-            let id = self.next_id;
-            self.next_id = if self.next_id >= u16::MAX as u32 {
-                2
-            } else {
-                self.next_id + 1
-            };
-            if !self.peers.contains_key(&id) {
-                return id;
-            }
         }
     }
 
@@ -3324,15 +3542,20 @@ impl LanSession {
         }
         if let Some(secret) = admission::parse_secret(field(parts, 11)) {
             if u64::from_str_radix(field(parts, 12), 16).ok() != Some(self.nonce)
-                || self.retired_secrets.contains(&secret) { return; }
+                || self.retired_secrets.contains(&secret)
+            {
+                return;
+            }
             if self.rebind_secret.is_some_and(|old| old != secret) {
                 self.retired_secrets.push(self.rebind_secret.unwrap());
                 self.peers.clear();
                 self.vars_in.clear();
                 self.schemas_in.clear();
+                self.cars_in.clear();
                 self.sounds = sounds::Sync::default();
                 self.var_receiver = vars::VarReceiver::default();
                 self.schema_receiver = vars::VarReceiver::default();
+                self.car_receiver = vars::VarReceiver::default();
                 self.reset_peer_sync(1);
                 self.connected = false;
             }
@@ -3360,6 +3583,7 @@ impl LanSession {
         self.answer = None;
         self.session = session;
         self.connected = true;
+        self.waiting_for_slot = false;
         self.lost_at = None;
         if was_timed_out {
             // the host is back after we had given up
@@ -3368,7 +3592,16 @@ impl LanSession {
         }
         self.host_seen = Instant::now();
         if first {
-            log::info!("LAN: connected to '{host_name}' (session {}), we are player {id}; the host's world: {} {} {:02}:{:02} weather '{}' season '{}'", session_hex(session), world.map, world.date, (world.time / 3600.0) as i32, ((world.time % 3600.0) / 60.0) as i32, world.weather, world.season);
+            log::info!(
+                "LAN: connected to '{host_name}' (session {}), we are player {id}; the host's world: {} {} {:02}:{:02} weather '{}' season '{}'",
+                session_hex(session),
+                world.map,
+                world.date,
+                (world.time / 3600.0) as i32,
+                ((world.time % 3600.0) / 60.0) as i32,
+                world.weather,
+                world.season
+            );
             self.events.push(LanEvent::Notice(format!(
                 "connected to {host_name}'s session ({players} player(s))"
             )));
@@ -3421,3 +3654,7 @@ impl Drop for LanSession {
 mod tests;
 
 mod session_sync;
+mod world_info;
+pub use world_info::{Footprint, WorldInfo};
+#[cfg(test)]
+use world_info::clean_date;

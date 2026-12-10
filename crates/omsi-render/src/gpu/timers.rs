@@ -2,6 +2,18 @@
 
 use crate::*;
 
+/// Projection overrides also serve desktop panels, which keep overlays. Only
+/// headset views belong in the two eye buckets; physical mirrors have no override.
+pub(crate) fn view_index(with_overlays: bool, projection: bool, second_eye: bool) -> usize {
+    if with_overlays {
+        1
+    } else if projection {
+        2 + second_eye as usize
+    } else {
+        0
+    }
+}
+
 /// GPU time per render pass from timestamp queries (OMSI_GPU_TIMERS). One frame is timed
 /// at a time: its readback has to arrive before the next one is measured. The passes
 /// partition the frame: each counts from the end of the one the GPU finished before it, so
@@ -21,6 +33,7 @@ pub(crate) struct GpuTimers {
     pub(crate) failed: Arc<std::sync::atomic::AtomicBool>,
     /// pass → (seconds, frames)
     pub(crate) totals: std::collections::BTreeMap<&'static str, (f64, u32)>,
+    pub(crate) intervals: std::collections::BTreeMap<&'static str, (f64, u32)>,
 }
 
 pub(crate) const GPU_TIMER_PASSES: u32 = 16;
@@ -61,6 +74,7 @@ impl GpuTimers {
             ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             totals: Default::default(),
+            intervals: Default::default(),
         })
     }
 }
@@ -96,7 +110,10 @@ impl DevicePoller {
         // loads, a slow chip's frame) this thread gave up with wgpu-hal's panic "Could not
         // lock adapter context" (#898, after #843). It is not needed there: every submit
         // of the frame runs the same upkeep (wgpu-core's `maintain` after `queue.submit`).
-        if cfg!(target_arch = "wasm32") || gl_backend() || omsi_cfg::flags::OMSI_NO_POLL_THREAD.is_set() {
+        if cfg!(target_arch = "wasm32")
+            || gl_backend()
+            || omsi_cfg::flags::OMSI_NO_POLL_THREAD.is_set()
+        {
             return None;
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -115,7 +132,10 @@ impl DevicePoller {
                 }
             })
             .ok()?;
-        Some(Self { stop, thread: Some(thread) })
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -128,14 +148,30 @@ impl Drop for DevicePoller {
     }
 }
 
-pub(crate) fn in_scope<'s, R>(pool: Option<&rayon::ThreadPool>, op: impl FnOnce(&rayon::Scope<'s>) -> R) -> R {
+pub(crate) fn in_scope<'s, R>(
+    pool: Option<&rayon::ThreadPool>,
+    op: impl FnOnce(&rayon::Scope<'s>) -> R,
+) -> R {
     match pool {
         Some(p) => p.in_place_scope(op),
         None => rayon::in_place_scope(op),
     }
 }
 
-pub(crate) fn run_parts<T: Send>(pool: Option<&rayon::ThreadPool>, parts: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+/// How many parts `run_parts` takes `n` instances in: many small ones, so a dense part holds up none.
+pub(crate) fn instance_parts(pool: Option<&rayon::ThreadPool>, n: usize) -> usize {
+    match pool {
+        Some(p) => (n / 1024).clamp(1, (p.current_num_threads() + 1) * 8),
+        // (a thread per part without a pool)
+        None => (n / 8192).clamp(1, 4),
+    }
+}
+
+pub(crate) fn run_parts<T: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    parts: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
     let Some(pool) = pool else {
         return std::thread::scope(|s| {
             let f = &f;
@@ -150,7 +186,8 @@ pub(crate) fn run_parts<T: Send>(pool: Option<&rayon::ThreadPool>, parts: usize,
     // done with one part, takes the next instead of waiting for it.
     let n = parts.max(1);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let out: Vec<std::sync::Mutex<Option<T>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let out: Vec<std::sync::Mutex<Option<T>>> =
+        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
     let work = || loop {
         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if k >= n {
@@ -166,7 +203,13 @@ pub(crate) fn run_parts<T: Send>(pool: Option<&rayon::ThreadPool>, parts: usize,
         }
         work();
     });
-    out.into_iter().map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner()).expect("render part")).collect()
+    out.into_iter()
+        .map(|o| {
+            o.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("render part")
+        })
+        .collect()
 }
 
 impl GpuTimers {
@@ -207,6 +250,17 @@ impl GpuTimers {
                 e.0 += ticks as f64 * period * 1e-9;
                 e.1 += 1;
             }
+            // The partition includes gaps and untimed work. Report actual begin/end
+            // intervals separately: a long gap must not be attributed to the next shader.
+            // Intervals can overlap on tile GPUs and must not be summed as a frame time.
+            for (k, label) in t.pending.iter().enumerate() {
+                let (a, b) = (stamps[k * 2], stamps[k * 2 + 1]);
+                if a > 0 && b >= a {
+                    let e = t.intervals.entry(label).or_default();
+                    e.0 += (b - a) as f64 * period * 1e-9;
+                    e.1 += 1;
+                }
+            }
             if let Some(ticks) = all {
                 let e = t.totals.entry("(all passes)").or_default();
                 e.0 += ticks as f64 * period * 1e-9;
@@ -236,7 +290,12 @@ fn partition(labels: &[&'static str], stamps: &[u64]) -> (Vec<(&'static str, u64
         out.push((*label, b.saturating_sub(prev.unwrap_or(*a))));
         prev = Some(*b);
     }
-    let all = order.iter().map(|o| o.0).min().zip(order.last()).map(|(first, last)| last.1.saturating_sub(first));
+    let all = order
+        .iter()
+        .map(|o| o.0)
+        .min()
+        .zip(order.last())
+        .map(|(first, last)| last.1.saturating_sub(first));
     (out, all)
 }
 
@@ -283,19 +342,27 @@ impl Renderer {
         for (k, t) in self.gpu_timers.iter().enumerate() {
             let Some(t) = t else { continue };
             for (label, v) in &t.totals {
-                let name = if k == 0 {
-                    format!("mirrors: {label}")
-                } else {
-                    label.to_string()
-                };
+                let prefix = ["mirrors: ", "", "left eye: ", "right eye: "][k];
+                let name = format!("{prefix}{label}");
                 out.push((name, v.0 / v.1.max(1) as f64 * 1000.0, v.1));
+            }
+            for (label, v) in &t.intervals {
+                let prefix = ["mirrors: ", "", "left eye: ", "right eye: "][k];
+                out.push((
+                    format!("{prefix}{label} (interval)"),
+                    v.0 / v.1.max(1) as f64 * 1000.0,
+                    v.1,
+                ));
             }
         }
         // the mirrors per frame, not per picture: a frame drawing two mirrors pays twice
-        let [mirrors, windows] = self.pictures.get();
-        let mirror_all = out.iter().find(|(n, _, _)| n == "mirrors: (all passes)").map(|(_, ms, k)| (*ms, *k));
+        let [mirrors, windows, left, _] = self.pictures.get();
+        let mirror_all = out
+            .iter()
+            .find(|(n, _, _)| n == "mirrors: (all passes)")
+            .map(|(_, ms, k)| (*ms, *k));
         if let Some((ms, k)) = mirror_all {
-            if let Some(f) = per_frame(ms, mirrors, windows) {
+            if let Some(f) = per_frame(ms, mirrors, windows + left) {
                 out.push(("mirrors: per frame".to_string(), f, k));
             }
         }
@@ -305,7 +372,17 @@ impl Renderer {
 
 #[cfg(test)]
 mod timer_tests {
-    use super::{partition, per_frame};
+    use super::{partition, per_frame, view_index};
+
+    #[test]
+    fn headset_eyes_never_share_mirror_or_desktop_timers() {
+        assert_eq!(view_index(false, false, false), 0);
+        assert_eq!(view_index(true, false, false), 1);
+        assert_eq!(view_index(true, true, true), 1); // desktop panel
+        assert_eq!(view_index(false, true, false), 2);
+        assert_eq!(view_index(false, true, true), 3);
+        assert_eq!(per_frame(5.0, 100, 200), Some(2.5)); // physical mirrors per stereo pair
+    }
 
     /// The first timed pass counts from its own begin; each other from the end of the one
     /// finished before it (the untimed work between them goes to it); the whole picture from
@@ -313,7 +390,10 @@ mod timer_tests {
     #[test]
     fn the_passes_partition_the_picture() {
         // main part 100..400, (untimed gap 400..450), main 450..900, upscale 900..1000
-        let (p, all) = partition(&["main part", "main", "upscale"], &[100, 400, 450, 900, 905, 1000]);
+        let (p, all) = partition(
+            &["main part", "main", "upscale"],
+            &[100, 400, 450, 900, 905, 1000],
+        );
         assert_eq!(p, vec![("main part", 300), ("main", 500), ("upscale", 100)]);
         assert_eq!(all, Some(900));
         // with the first part untimed (as before), the main pass alone missed its 300
@@ -340,7 +420,10 @@ mod run_parts_tests {
     /// with the caller taking them too while a helper is slow to start.
     #[test]
     fn every_part_once_in_order() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
         let runs = std::sync::atomic::AtomicUsize::new(0);
         let out = super::run_parts(Some(&pool), 9, |k| {
             runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -353,5 +436,17 @@ mod run_parts_tests {
         assert_eq!(runs.into_inner(), 9);
         assert_eq!(super::run_parts(None, 3, |k| k), vec![0, 1, 2]);
         assert_eq!(super::run_parts(Some(&pool), 0, |k| k), vec![0]);
+    }
+
+    /// A city's instances in many parts with a pool, a few threads' worth without one.
+    #[test]
+    fn instance_parts_many_with_a_pool_few_without() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        assert_eq!(super::instance_parts(Some(&pool), 140_000), 72);
+        assert_eq!(super::instance_parts(Some(&pool), 500), 1);
+        assert_eq!(super::instance_parts(None, 140_000), 4);
     }
 }

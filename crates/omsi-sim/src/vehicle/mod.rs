@@ -1,15 +1,15 @@
 //! A road vehicle: its type (definition + compiled scripts + model) and instances.
 
-use crate::particles::ParticleSet;
-use crate::anim::{pivot_from_mesh, MeshAnimator};
+use crate::anim::{MeshAnimator, pivot_from_mesh};
 use crate::host::VehicleHost;
+use crate::particles::ParticleSet;
 use crate::physics::{Controls, VehiclePhysics};
 use anyhow::{Context, Result};
 use glam::{DVec3, Mat4, Quat, Vec3, Vec4};
 use hashbrown::HashMap;
-use omsi_geometry::{mesh_from_o3d, MeshData};
+use omsi_geometry::{MeshData, mesh_from_o3d};
 use omsi_model::{MaterialDef, Model};
-use omsi_script::{compile, CompileInput, Program, State, Vm};
+use omsi_script::{CompileInput, Op, Program, State, Vm, compile};
 use omsi_vehicle::Vehicle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,34 +20,59 @@ mod pax_vars;
 use engine_vars::Ev;
 pub use pax_vars::PaxVars;
 mod reload;
-pub use damage::{BrokenGlass, DynamicImpact, VehicleDent};
+pub use damage::{
+    BodyMark, BrokenGlass, DamageState, DynamicImpact, VehicleDent, VehicleScratch,
+    realistic_damage, set_realistic_damage,
+};
+mod cab_wheel;
+pub use cab_wheel::{CAB_WHEEL_MIN_FACTOR, cab_wheel_scale, is_cab_wheel_anim};
+mod cabs;
+pub use cabs::{cabin_of, part_cab_seat};
 mod car_run;
+mod car_state;
 mod contact;
 mod coupling;
 mod drive;
+mod emission;
+pub mod road_dirt;
+pub use road_dirt::{DirtWeather, RoadDirt};
+pub mod wiper_blades;
+pub use wiper_blades::WiperSweep;
 mod instance;
+mod light_emitters;
+mod load;
+mod panto;
 mod pose;
 mod program_ids;
 mod props;
 mod radio;
+mod rail;
+mod sway;
+mod track_feel;
 mod trailer;
 mod trolley;
 mod types;
 mod update;
 mod vars;
 mod visuals;
-mod weather;
+pub(crate) mod weather;
 
+pub use car_run::CarRun;
 pub use contact::*;
 pub use coupling::*;
-pub use car_run::CarRun;
 #[cfg(test)]
 use drive::*;
+pub use panto::{Catenary, PantoGear};
 pub use pose::*;
+pub use program_ids::ScriptedCabinAir;
 pub use props::*;
+pub use rail::RailEnv;
+pub use sway::SwayRole;
+pub use track_feel::BogieGround;
 pub use trailer::*;
-pub use trolley::TrolleyGear;
+pub use trolley::{ROPE_RATE, TrolleyGear};
 pub use types::*;
+pub(crate) use update::NO_FACE_BELOW;
 use update::*;
 pub use weather::*;
 
@@ -114,6 +139,10 @@ pub struct VehicleInstance {
     seat: (f32, f32, Vec3),
     pub bank: f32,
     pub animators: Vec<MeshAnimator>,
+    /// The cab wheel's rotation lock to lock the steering wheel's animations are scaled to
+    /// (degrees; 0 = the model's own, see `set_cab_wheel_rotation`).
+    cab_wheel_rotation: u32,
+    cab_wheel: crate::anim::CabWheel,
     /// Current mesh-space transforms, parallel to `ty.meshes`.
     pub mesh_transforms: Vec<Mat4>,
     pub mesh_props: Vec<MeshProps>,
@@ -145,8 +174,10 @@ pub struct VehicleInstance {
     pub dynamic_boxes: Vec<crate::collision::Obb>,
     /// Contacts with moving vehicles, handed back to traffic after the player's physics step.
     pub dynamic_impacts: Vec<DynamicImpact>,
-    /// New dents waiting for their per-instance render mesh to be updated.
-    damage_dents: Vec<VehicleDent>,
+    /// New dents, scratches and fallen panes waiting for the view (see `damage`).
+    marks: Vec<BodyMark>,
+    /// The realistic damage the vehicle carries (see `damage`).
+    pub damage: DamageState,
     broken_glass: Vec<BrokenGlass>,
     glass_broken: Vec<bool>,
     /// A collision happened this frame: the `{trigger:collision}` block runs after physics.
@@ -179,6 +210,17 @@ pub struct VehicleInstance {
     /// How dirty the body is (0..1). OMSI reports it to the model as `Dirt_Norm`, where
     /// it scales the alpha of the dirt overlay; the bus wash clears it.
     pub dirt: f32,
+    /// The road dirt on the body by where it lands (VoyOMSI, #1386; see `RoadDirt`): the
+    /// enhanced picture's `procedural_dirt`. The bus wash clears it with `dirt`.
+    pub road_dirt: RoadDirt,
+    /// Whether the enhanced picture lays the road dirt on this vehicle now (set each frame by
+    /// `omsi_scene::road_dirt`): then its own dirt overlays are hidden, one of the two showing.
+    /// A vehicle past the picture's limit keeps its overlays.
+    pub road_dirt_drawn: std::sync::atomic::AtomicBool,
+    /// The fields its wiper blades have swept, one per blade (`wiper_blades::blades`): the
+    /// road dirt is wiped off the glass there (`WiperSweep`). Empty until the picture draws
+    /// its road dirt.
+    pub wiper_sweeps: Vec<WiperSweep>,
     /// Rigid-body dynamics (player vehicles); None = simple kinematic model.
     pub rigid: Option<crate::rigid::RigidBody>,
     /// The tyre meshes that are seated on their physical hub (see `seat_wheels`): mesh,
@@ -199,6 +241,10 @@ pub struct VehicleInstance {
     /// out of sight, and the time it missed is made up at once when it comes back. The body,
     /// the coupled parts and the scripts still run every frame.
     pub ai_visuals: bool,
+    /// Seconds between the runs of an AI vehicle's script while it is out of sight and far
+    /// off (0 = every frame): its animations are not drawn, so the script's results wait
+    /// (`TrafficSim::set_visibility`).
+    pub ai_script_period: f32,
     ai_visuals_missed: f32,
     /// The coupled parts were moved on in the traffic's step already (`step_ai_trailers`):
     /// the frame's scripts and animations leave them be.
@@ -207,6 +253,12 @@ pub struct VehicleInstance {
     /// (`crate::view_events::CarLooks`), copied only when the vehicle gains a variable.
     var_index: std::sync::Arc<HashMap<String, omsi_script::VarId>>,
     model_only_vars: Vec<String>,
+    /// Values chosen over the paint scheme's own `[setvar]`s (`--setvar`): what
+    /// `apply_scheme_vars_each_frame` writes for those variables instead of the scheme's.
+    scheme_overrides: Vec<(String, f32)>,
+    /// The values the paint schemes' `[setvar]` variables have without a scheme, put back
+    /// when another livery no longer sets them.
+    paint_base: Vec<(String, f32)>,
     /// Where each mesh's material properties come from, resolved against `var_index`
     /// (rebuilt when the vehicle gains engine variables).
     props_plan: PropsPlan,
@@ -229,13 +281,45 @@ pub struct VehicleInstance {
     v_accel: [Option<omsi_script::VarId>; 3],
     v_wheels: Vec<[[Option<omsi_script::VarId>; 5]; 2]>,
     v_springfactor: Vec<[Option<omsi_script::VarId>; 2]>,
+    v_surface: Vec<[Option<omsi_script::VarId>; 2]>,
     /// The passengers' door variables, looked up on first use (see `pax_vars`); made
     /// again when the vehicle gains a variable.
     pax_vars: std::sync::OnceLock<PaxVars>,
     /// The engine's own variables (see `engine_vars`), the same way.
     engine_ids: std::sync::OnceLock<engine_vars::EngineVarIds>,
+    /// The train's control cables (see `car_run::Cables`): the head car's `read` variables
+    /// take what is on them in `run_control_cables`.
+    cables: car_run::Cables,
+    /// The train is driven from a cab turned round in it: `train_me_reverse` of every car
+    /// is as seen from that end.
+    pub(super) turned: bool,
+    /// The train is on the rails under the player: each of its cars rocks on its own springs
+    /// (see `sway`).
+    pub rail_sway: bool,
+    /// `retrail`'s working storage for the sway, kept from frame to frame: each part's
+    /// roll, and the cars laid so far (their origin behind the vehicle's, their bank).
+    /// Untouched while `rail_sway` is off.
+    pub(super) sway_rolls: Vec<Option<f32>>,
+    pub(super) sway_cars: Vec<(f64, f32)>,
+    /// The coupled part (its index in `trailers`) whose driver's cab the player sits in, the
+    /// NF6D's rear cab: the keys and switches go to that part's own scripts (see `trigger`).
+    /// None in the leading vehicle's cab.
+    pub active_cab: Option<usize>,
     /// The program's own variables the engine uses every frame (see `program_ids`).
     program_ids: std::sync::OnceLock<program_ids::ProgramIds>,
     /// A trolleybus's poles and traction (see `trolley`); None for every other vehicle.
     pub trolley: Option<Box<TrolleyGear>>,
+    /// A rail vehicle's pantograph against the wire (see `panto`); None without one.
+    panto: Option<Box<PantoGear>>,
+    /// The track a rail vehicle runs on (see `rail`); None for a road vehicle.
+    rail_env: Option<RailEnv>,
+    /// The vehicle's scripts have driven it (else pedals move it, see `rail`).
+    rail_scripted: bool,
+    rail_out: Option<crate::rail::Outcome>,
+    rail_log: f32,
+    /// The brake system and the couplings of a rail vehicle whose file describes them.
+    rail_brake_sys: Option<crate::rail::brake::BrakeSystem>,
+    rail_chain: Option<crate::rail::chain::Chain>,
+    /// The train broke in two at a coupling: the brakes are applied.
+    rail_broken: bool,
 }

@@ -5,10 +5,13 @@ use crate::*;
 
 impl Renderer {
     pub fn new_scene(&self) -> Scene {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Scene {
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             meshes: Vec::new(),
             textures: Vec::new(),
             glass_slot: None,
+            active_film_instances: Default::default(),
             materials: Vec::new(),
             trolley_wire_drawn: Vec::new(),
             instances: Vec::new(),
@@ -18,12 +21,14 @@ impl Renderer {
             interior_free: Vec::new(),
             coronas: Vec::new(),
             model_buf: None,
+            model_epoch: 0,
             params_buf: None,
             light_buf: None,
             grid_buf: None,
             corona_buf: None,
             corona_count: 0,
             corona_sent: Vec::new(),
+            snow_track_seen: 0,
             smoke: Vec::new(),
             smoke_buf: None,
             smoke_count: 0,
@@ -32,9 +37,11 @@ impl Renderer {
             corona_runs: Vec::new(),
             draw_buf: None,
             camera_bind_group: None,
+            ground_camera_bind_group: None,
             shadow_bind_group: None,
             precip_bind_group: None,
             sky_bind_group: None,
+            sky_textures: None,
             overlays: Vec::new(),
             premultiplied: Default::default(),
             transposed: Default::default(),
@@ -69,7 +76,10 @@ impl Renderer {
             grid_strength: Vec::new(),
             grid_marks: Vec::new(),
             smoke_scratch: Default::default(),
-            lamp_shadow_last: Vec::new(),
+            lamp_slots: Default::default(),
+            cabin_slots: Default::default(),
+            cube_slots: Default::default(),
+            cabin_places: Vec::new(),
             last_lights: Vec::new(),
             bind_groups: HashMap::new(),
             looks: hashbrown::HashMap::new(),
@@ -91,7 +101,8 @@ impl Renderer {
     /// (a vehicle set, named by `model`): its steps are worked out for the first copy only.
     pub fn begin_shared_object(&self, scene: &mut Scene, model: impl std::hash::Hash) {
         use std::hash::{BuildHasher, BuildHasherDefault};
-        let key = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(model);
+        let key = BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default()
+            .hash_one(model);
         scene.object_run.begin(Some(key));
     }
 
@@ -113,10 +124,31 @@ impl Renderer {
         let draw_order = scene.next_instance_order;
         scene.next_instance_order += 1;
         let key = crate::frame_plan::origin_key(origin);
-        let slot_levels = scene.object_run.levels(key, draw_order, mesh, transform, &scene.meshes[mesh].flats, slots);
+        let alpha: Vec<_> = materials
+            .iter()
+            .map(|&id| {
+                scene
+                    .materials
+                    .get(id)
+                    .map_or(crate::AlphaMode::Opaque, |m| m.alpha)
+            })
+            .collect();
+        let (slot_levels, slot_depth_caps, slot_depth_floors) =
+            scene.object_run.levels_for_materials_with_depth_planes(
+                key,
+                draw_order,
+                mesh,
+                transform,
+                &scene.meshes[mesh].flats,
+                slots,
+                &alpha,
+                &scene.meshes[mesh].depth_normals,
+            );
         scene.instances.push(Instance {
             draw_order,
             slot_levels,
+            slot_depth_floors,
+            slot_depth_caps,
             mesh,
             transform,
             origin,
@@ -149,11 +181,14 @@ impl Renderer {
             casts_shadow: true,
             shadow_owner: None,
             roof: None,
+            roof_snow: None,
         });
+        let idx = scene.instances.len() - 1;
         if scene.bounds_known.get(mesh).copied().unwrap_or(false) {
-            scene.bounds_users.push(scene.instances.len() - 1);
+            scene.bounds_users.push(idx);
         }
-        scene.instances.len() - 1
+        scene.update_active_film(idx);
+        idx
     }
 
     pub fn add_surface_instance(
@@ -174,10 +209,22 @@ impl Renderer {
         let draw_order = scene.next_instance_order;
         scene.next_instance_order += 1;
         let key = crate::frame_plan::origin_key(origin);
-        let slot_levels = scene.object_run.levels(key, draw_order, mesh, transform, &scene.meshes[mesh].flats, slots);
+        let (slot_levels, slot_depth_caps, slot_depth_floors) =
+            scene.object_run.levels_for_materials_with_depth_planes(
+                key,
+                draw_order,
+                mesh,
+                transform,
+                &scene.meshes[mesh].flats,
+                slots,
+                &[],
+                &scene.meshes[mesh].depth_normals,
+            );
         scene.instances.push(Instance {
             draw_order,
             slot_levels,
+            slot_depth_floors,
+            slot_depth_caps,
             mesh,
             transform,
             origin,
@@ -210,11 +257,14 @@ impl Renderer {
             casts_shadow: false,
             shadow_owner: None,
             roof: None,
+            roof_snow: None,
         });
+        let idx = scene.instances.len() - 1;
         if scene.bounds_known.get(mesh).copied().unwrap_or(false) {
-            scene.bounds_users.push(scene.instances.len() - 1);
+            scene.bounds_users.push(idx);
         }
-        scene.instances.len() - 1
+        scene.update_active_film(idx);
+        idx
     }
 
     /// A vehicle's shadow blob: a surface instance (see `Instance::blob`).
@@ -258,9 +308,10 @@ impl Renderer {
             return first;
         }
         let first = scene.interior_lights.len() as u32;
-        scene
-            .interior_lights
-            .extend((0..n).map(|_| PointLight { intensity: 0.0, ..Default::default() }));
+        scene.interior_lights.extend((0..n).map(|_| PointLight {
+            intensity: 0.0,
+            ..Default::default()
+        }));
         first
     }
 
@@ -285,7 +336,11 @@ impl Renderer {
     /// Which lamps light an instance: `count` (up to `MAX_LAMPS_PER_MESH`) slots from `first` (see
     /// `Instance::interior_lamps`).
     pub fn set_interior_lamps(&self, scene: &mut Scene, instance: usize, first: u32, count: u32) {
-        let code = if count == 0 { 0 } else { first * LAMP_CODE_STRIDE + count.min(MAX_LAMPS_PER_MESH) };
+        let code = if count == 0 {
+            0
+        } else {
+            first * LAMP_CODE_STRIDE + count.min(MAX_LAMPS_PER_MESH)
+        };
         let i = &mut scene.instances[instance];
         if i.interior_lamps != code {
             i.interior_lamps = code;
@@ -312,6 +367,58 @@ impl Renderer {
     pub fn set_casts_shadow(&self, scene: &mut Scene, instance: usize, on: bool) {
         if let Some(i) = scene.instances.get_mut(instance) {
             i.casts_shadow = on;
+        }
+    }
+
+    /// The depth step of a spline laid on an earlier spline of its tile at the same height
+    /// (every slot alike, at most `MAX_LEVEL`; see `draw_order_level`).
+    pub fn set_spline_layer(&self, scene: &mut Scene, instance: usize, level: u8) {
+        if let Some(i) = scene.instances.get_mut(instance) {
+            let level = level.min(crate::scene::overlay::MAX_LEVEL);
+            if i.slot_levels.iter().any(|l| *l != level)
+                || i.slot_depth_caps
+                    .iter()
+                    .any(|caps| caps.positive.is_finite() || caps.negative.is_finite())
+            {
+                i.slot_levels.iter_mut().for_each(|l| *l = level);
+                i.slot_depth_caps
+                    .fill(crate::scene::overlay::DepthCaps::default());
+                Self::mark_changed(scene, instance);
+            }
+        }
+    }
+
+    /// 淺層重疊支撐面最多提升一階；已覆蓋較高堆疊的支撐面保留原深度階數。
+    pub fn limit_duplicate_support_depth(&self, scene: &mut Scene, instance: usize) {
+        let Some(i) = scene.instances.get_mut(instance) else {
+            return;
+        };
+        let Some(mesh) = scene.meshes.get(i.mesh) else {
+            return;
+        };
+        let mut changed = false;
+        for &slot in &mesh.duplicate_surface_slots {
+            if let Some(current) = i.slot_levels.get_mut(slot) {
+                let floor = i.slot_depth_floors.get(slot).copied().unwrap_or(0);
+                let limited = crate::scene::overlay::duplicate_support_level(*current, floor);
+                if *current != limited {
+                    *current = limited;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            Self::mark_changed(scene, instance);
+        }
+    }
+
+    /// How much snow lies on the roof of an instance's vehicle (see [`Instance::roof_snow`]).
+    pub fn set_roof_snow(&self, scene: &mut Scene, instance: usize, snow: Option<f32>) {
+        if let Some(i) = scene.instances.get_mut(instance) {
+            if i.roof_snow != snow {
+                i.roof_snow = snow;
+                Self::mark_changed(scene, instance);
+            }
         }
     }
 
@@ -436,12 +543,23 @@ impl Renderer {
     /// through the instance transform (the model matrix is that transform moved by the
     /// origin, so no matrix product is needed), the radius scaled by the largest axis.
     pub(crate) fn bounding_sphere(scene: &Scene, i: &Instance) -> (Vec3, f32) {
-        let b = if scene.cache_bounds { i.bounds } else { InstanceBounds::new(&scene.meshes[i.mesh], i.transform) };
-        (b.centre + (i.origin - scene.render_origin).as_vec3(), b.radius)
+        let b = if scene.cache_bounds {
+            i.bounds
+        } else {
+            InstanceBounds::new(&scene.meshes[i.mesh], i.transform)
+        };
+        (
+            b.centre + (i.origin - scene.render_origin).as_vec3(),
+            b.radius,
+        )
     }
 
     pub(crate) fn instance_scale(scene: &Scene, i: &Instance) -> f32 {
-        if scene.cache_bounds { i.bounds.scale } else { transform_scale(i.transform) }
+        if scene.cache_bounds {
+            i.bounds.scale
+        } else {
+            transform_scale(i.transform)
+        }
     }
 
     pub(crate) fn mesh_bounds_changed(scene: &mut Scene, mesh: MeshId) {
@@ -468,10 +586,14 @@ impl Renderer {
     }
 
     pub(crate) fn prepare_bounds(scene: &mut Scene) {
-        if !scene.cache_bounds { return; }
+        if !scene.cache_bounds {
+            return;
+        }
         let blocks = scene.instances.len().div_ceil(CULL_BLOCK);
         let all = scene.dirty || scene.block_bounds.len() != blocks;
-        scene.block_bounds.resize(blocks, (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)));
+        scene
+            .block_bounds
+            .resize(blocks, (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)));
         scene.block_dirty.resize(blocks, false);
         let grow = |bb: &mut (DVec3, DVec3), i: &Instance| {
             let c = i.origin + i.bounds.centre.as_dvec3();
@@ -501,7 +623,9 @@ impl Renderer {
                 // Scan once per pose update, rather than once per shadow/mirror view.
                 if scene.bounds_users_stale {
                     let known = &scene.bounds_known;
-                    scene.bounds_users = (0..scene.instances.len()).filter(|&k| known.get(scene.instances[k].mesh).copied().unwrap_or(false)).collect();
+                    scene.bounds_users = (0..scene.instances.len())
+                        .filter(|&k| known.get(scene.instances[k].mesh).copied().unwrap_or(false))
+                        .collect();
                     scene.bounds_users_stale = false;
                 }
                 let all: Vec<usize>;
@@ -512,7 +636,9 @@ impl Renderer {
                     &scene.bounds_users
                 };
                 for &k in scan {
-                    let Some(i) = scene.instances.get_mut(k) else { continue };
+                    let Some(i) = scene.instances.get_mut(k) else {
+                        continue;
+                    };
                     if scene.bounds_meshes.get(i.mesh).copied().unwrap_or(false) {
                         i.bounds = InstanceBounds::new(&scene.meshes[i.mesh], i.transform);
                         grow(&mut scene.block_bounds[k / CULL_BLOCK], i);
@@ -527,7 +653,9 @@ impl Renderer {
         }
         let rebuild = |scene: &mut Scene, b: usize| {
             let mut bb = (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN));
-            for i in &scene.instances[b * CULL_BLOCK..((b + 1) * CULL_BLOCK).min(scene.instances.len())] {
+            for i in
+                &scene.instances[b * CULL_BLOCK..((b + 1) * CULL_BLOCK).min(scene.instances.len())]
+            {
                 grow(&mut bb, i);
             }
             scene.block_bounds[b] = bb;
@@ -553,7 +681,9 @@ impl Renderer {
     }
 
     pub(crate) fn cull_blocks(scene: &Scene) -> Option<Vec<(Vec3, f32)>> {
-        (scene.cache_bounds && scene.block_bounds.len() == scene.instances.len().div_ceil(CULL_BLOCK)).then(|| {
+        (scene.cache_bounds
+            && scene.block_bounds.len() == scene.instances.len().div_ceil(CULL_BLOCK))
+        .then(|| {
             scene
                 .block_bounds
                 .iter()
@@ -561,7 +691,10 @@ impl Renderer {
                     if lo.x > hi.x {
                         (Vec3::ZERO, 0.0)
                     } else {
-                        (((lo + hi) * 0.5 - scene.render_origin).as_vec3(), ((hi - lo).length() * 0.5) as f32)
+                        (
+                            ((lo + hi) * 0.5 - scene.render_origin).as_vec3(),
+                            ((hi - lo).length() * 0.5) as f32,
+                        )
                     }
                 })
                 .collect()
@@ -581,6 +714,29 @@ impl Renderer {
             AlphaMode::Opaque | AlphaMode::Test => 1.0,
             AlphaMode::Blend if transmap_declared => 1.0,
             AlphaMode::Blend => alpha,
+        }
+    }
+}
+
+impl Scene {
+    pub(crate) fn has_film(&self) -> bool {
+        !self.active_film_instances.is_empty()
+    }
+
+    pub(crate) fn update_active_film(&mut self, instance: usize) {
+        let i = &self.instances[instance];
+        let active = i.visible
+            && i.materials.iter().zip(&i.slot_alpha).any(|(&id, &a)| {
+                a > 0.0
+                    && self
+                        .materials
+                        .get(id)
+                        .is_some_and(|m| m.uniform.emissive[3] > 1.5)
+            });
+        if active {
+            self.active_film_instances.insert(instance);
+        } else {
+            self.active_film_instances.remove(&instance);
         }
     }
 }

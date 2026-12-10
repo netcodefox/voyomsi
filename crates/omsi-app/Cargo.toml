@@ -35,6 +35,7 @@ omsi-render = { path = "../omsi-render" }
 omsi-photo = { path = "../omsi-photo" }
 omsi-mt = { path = "../omsi-mt" }
 omsi-sim = { path = "../omsi-sim" }
+omsi-transit = { path = "../omsi-transit" }
 omsi-trolley = { path = "../omsi-trolley" }
 omsi-htmlengine = { path = "../omsi-htmlengine" }
 omsi-plugin = { path = "../omsi-plugin" }
@@ -58,6 +59,7 @@ omsi-platform = { path = "../omsi-platform" }
 omsi-guard = { path = "../omsi-guard" }
 omsi-admin = { path = "../omsi-admin" }
 omsi-lan = { path = "../omsi-lan" }
+omsi-remote = { path = "../omsi-remote" }
 omsi-input = { path = "../omsi-input" }
 omsi-xr = { path = "../omsi-xr" }
 omsi-plugin-ui = { path = "../omsi-plugin-ui" }
@@ -66,7 +68,10 @@ omsi-career = { path = "../omsi-career" }
 omsi-soundscape = { path = "../omsi-soundscape" }
 omsi-world = { path = "../omsi-world" }
 omsi-scene = { path = "../omsi-scene" }
+omsi-telemetry = { path = "../omsi-telemetry" }
 omsi-ui = { path = "../omsi-ui" }
+omsi-settings-ui = { path = "../omsi-settings-ui" }
+omsi-multiplayer-ui = { path = "../omsi-multiplayer-ui" }
 omsi-launcher-core = { path = "../omsi-launcher-core" }
 omsi-launcher-api = { path = "../omsi-launcher-api" }
 omsi-launcher-model = { path = "../omsi-launcher-model" }
@@ -128,6 +133,8 @@ jni = "0.21"
 ndk-context = "0.1"
 
 [dev-dependencies]
+# Test-only access to the actual clickable control rectangles in the pause menu.
+omsi-ui = { path = "../omsi-ui", features = ["test-support"] }
 # the control names from a table (`ControlNames::from_table`) for the key picker's tests
 omsi-input = { path = "../omsi-input", features = ["test-support"] }
 # the stages' declared groups held against what their code reaches (`frame_stages/access_tests.rs`)

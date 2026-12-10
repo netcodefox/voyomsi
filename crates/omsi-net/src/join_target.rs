@@ -28,7 +28,9 @@ pub fn describe_join(text: &str) -> Result<String, String> {
         return Ok("search the local network for a hosted session".into());
     }
     if let Some(url) = ws::ws_url(t) {
-        return Ok(format!("a server on the internet, reached over a WebSocket ({url})"));
+        return Ok(format!(
+            "a server on the internet, reached over a WebSocket ({url})"
+        ));
     }
     if looks_like_code(t) {
         let c = SessionCode::decode(t)?;
@@ -36,7 +38,10 @@ pub fn describe_join(text: &str) -> Result<String, String> {
             return Ok(format!("session {}: its host is looked for on the local network and over the internet", session_hex(c.session)));
         }
         if c.protocol as u32 != PROTOCOL {
-            return Err(format!("this code was made by a game with LAN protocol {}, this one speaks {PROTOCOL} - both players need the same version", c.protocol));
+            return Err(format!(
+                "this code was made by a game with LAN protocol {}, this one speaks {PROTOCOL} - both players need the same version",
+                c.protocol
+            ));
         }
         let at: Vec<String> = c
             .ips
@@ -54,14 +59,17 @@ pub fn describe_join(text: &str) -> Result<String, String> {
             Ok(p) if (1..=65535).contains(&p) => {
                 Ok(format!("a session hosted on this computer, port {p}"))
             }
-            _ => Err(format!("{t} is not a port (1 to 65535)")),
+            _ => Err(format!("the number {t} is not a port (1 to 65535)")),
         };
     }
     if let Ok(a) = t.parse::<SocketAddr>() {
         return Ok(format!("the host at {a}"));
     }
     if let Ok(ip) = t.parse::<std::net::IpAddr>() {
-        return Ok(format!("the host at {ip}, port {DEFAULT_PORT}"));
+        return Ok(format!(
+            "the host at {ip}, ports {DEFAULT_PORT}-{}",
+            DEFAULT_PORT + PORT_RANGE - 1
+        ));
     }
     let (host, port) = match t.rsplit_once(':') {
         Some((h, p)) => match p.parse::<u16>() {
@@ -69,7 +77,7 @@ pub fn describe_join(text: &str) -> Result<String, String> {
             _ => {
                 return Err(format!(
                     "the part after ':' must be a port (1 to 65535), not '{p}'"
-                ))
+                ));
             }
         },
         None => (t, DEFAULT_PORT),
@@ -87,9 +95,18 @@ pub fn describe_join(text: &str) -> Result<String, String> {
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
     {
-        return Ok(format!("the computer named {host}, port {port}"));
+        return Ok(if t.rsplit_once(':').is_some() {
+            format!("the computer named {host}, port {port}")
+        } else {
+            format!(
+                "the computer named {host}, ports {DEFAULT_PORT}-{}",
+                DEFAULT_PORT + PORT_RANGE - 1
+            )
+        });
     }
-    Err(format!("'{t}' is neither a session code (OMSI-XXXX-XXXX-XXXX), an address (192.168.1.20 or 192.168.1.20:27015), a port, nor empty (search)"))
+    Err(format!(
+        "the entry '{t}' is neither a session code (OMSI-XXXX-XXXX-XXXX), an address (192.168.1.20 or 192.168.1.20:27015), a port, nor empty (search)"
+    ))
 }
 
 /// Read what a player typed into the join field: a session code, `ip`, `ip:port`,
@@ -118,7 +135,7 @@ pub fn parse_join(text: &str) -> Result<JoinTarget, String> {
                 session: None,
                 protocol: None,
             }),
-            _ => Err(format!("{t} is not a port (1 to 65535)")),
+            _ => Err(format!("the number {t} is not a port (1 to 65535)")),
         };
     }
     if let Ok(a) = t.parse::<SocketAddr>() {
@@ -130,7 +147,7 @@ pub fn parse_join(text: &str) -> Result<JoinTarget, String> {
     }
     if let Ok(ip) = t.parse::<std::net::IpAddr>() {
         return Ok(JoinTarget::Direct {
-            addrs: vec![SocketAddr::new(ip, DEFAULT_PORT)],
+            addrs: default_addresses(ip),
             session: None,
             protocol: None,
         });
@@ -141,8 +158,8 @@ pub fn parse_join(text: &str) -> Result<JoinTarget, String> {
             Ok(p) if p > 0 => (h, p),
             _ => {
                 return Err(format!(
-                    "'{t}': the part after ':' must be a port (1 to 65535)"
-                ))
+                    "the entry '{t}': the part after ':' must be a port (1 to 65535)"
+                ));
             }
         },
         None => (t, DEFAULT_PORT),
@@ -152,13 +169,63 @@ pub fn parse_join(text: &str) -> Result<JoinTarget, String> {
         || host.contains(char::is_whitespace)
         || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
-        return Err(format!("'{t}' is neither a session code (OMSI-…), an address (192.168.1.20 or 192.168.1.20:27015) nor a port"));
+        return Err(format!(
+            "the entry '{t}' is neither a session code (OMSI-…), an address (192.168.1.20 or 192.168.1.20:27015) nor a port"
+        ));
     }
     match (host, port).to_socket_addrs() {
         Ok(mut it) => match it.find(|a| a.is_ipv4()) {
-            Some(a) => Ok(JoinTarget::Direct { addrs: vec![a], session: None, protocol: None }),
-            None => Err(format!("{host} has no IPv4 address")),
+            Some(a) => Ok(JoinTarget::Direct {
+                addrs: if t.rsplit_once(':').is_some() {
+                    vec![a]
+                } else {
+                    default_addresses(a.ip())
+                },
+                session: None,
+                protocol: None,
+            }),
+            None => Err(format!("the computer {host} has no IPv4 address")),
         },
-        Err(e) => Err(format!("'{t}' is neither a session code (OMSI-…), an address nor a port, and no computer of that name was found ({e})")),
+        Err(e) => Err(format!(
+            "the entry '{t}' is neither a session code (OMSI-…), an address nor a port, and no computer of that name was found ({e})"
+        )),
+    }
+}
+
+fn default_addresses(ip: std::net::IpAddr) -> Vec<SocketAddr> {
+    (DEFAULT_PORT..DEFAULT_PORT + PORT_RANGE)
+        .map(|port| SocketAddr::new(ip, port))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portless_targets_cover_host_range() {
+        for target in ["192.168.1.20", "::1", "localhost"] {
+            let JoinTarget::Direct { addrs, .. } = parse_join(target).unwrap() else {
+                panic!("expected direct target");
+            };
+            assert_eq!(addrs.len(), usize::from(PORT_RANGE), "{target}");
+            let ports: Vec<_> = addrs.iter().map(SocketAddr::port).collect();
+            assert_eq!(
+                ports,
+                (DEFAULT_PORT..DEFAULT_PORT + PORT_RANGE).collect::<Vec<_>>()
+            );
+            assert!(describe_join(target).unwrap().contains("ports 27015-27024"));
+        }
+    }
+
+    #[test]
+    fn explicit_targets_remain_exact() {
+        for target in ["27017", "127.0.0.1:27017", "[::1]:27017", "localhost:27017"] {
+            let JoinTarget::Direct { addrs, .. } = parse_join(target).unwrap() else {
+                panic!("expected direct target");
+            };
+            assert_eq!(addrs.len(), 1, "{target}");
+            assert_eq!(addrs[0].port(), 27017);
+        }
     }
 }

@@ -1,7 +1,7 @@
 // Loading the content and keeping the duty: what the pages share.
 
 import { call, on, onPhone, inTauri } from './api.js';
-import { S, set, toast, remembered } from './store.js';
+import { S, set, toast, remembered, remember } from './store.js';
 import { setLanguage, t, hhmm } from './i18n.js';
 
 /** The duty as the launcher remembers it (`launcher-duty.json`, shared with the game's own
@@ -11,8 +11,8 @@ export const CHOICE_DEFAULTS = {
   map: '', entry: -1, line: null, tour: null, free: false,
   time: 9 * 60, start_trip: null, date: '1989-05-30',
   season: 'auto', phase: 'mid', own_date: null,
-  weather: '', traffic: 30, passengers: true, schedule: true, autostart: false, on_foot: false,
-  lan_mode: 'off', lan_addr: '', lan_ws_fallback: null, version: 2,
+  weather: '', traffic: 30, passengers: true, schedule: true, autostart: false, comfortable_cabin_on_start: false, on_foot: false,
+  lan_mode: 'off', lan_addr: '', lan_ws_fallback: null, session_buses: '', version: 2,
 };
 
 export async function boot() {
@@ -25,13 +25,12 @@ export async function boot() {
   Object.assign(choice, clockPatch(choice, b.settings));
   set({ boot: b, settings: b.settings, config: b.config, choice, favourites: b.favourites || [], ready: true, page: b.root ? 'drive' : 'setup' });
   if (b.crash) set({ crash: b.crash });
-  applyTheme();
+  reconcileTheme(b.settings);
+  await applyTheme();
   if (b.root) {
     loadContent();
     readAhead();
     loadDepot();
-    // (the bus preview's helper and renderer get ready while the page is read)
-    call('preview_warm').catch(() => {});
   }
   startPolling();
   on('vehicles-progress', (p) => set({ vehiclesProgress: p }));
@@ -58,11 +57,29 @@ export function fitWindow() {
   if (inTauri) call('fit_zoom', { size: Number(launcherSize()) || 1 }).catch(() => {});
 }
 
+export function resolvedTheme(pick = remembered('theme', 'dark')) {
+  return pick === 'light' || (pick === 'system' && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+}
+
+// 啟動與重新載入皆以遊戲儲存值為準，避免舊的啟動器偏好覆寫它。
+// System 僅在目前解析值與儲存值一致時保留；不同時採用明確的 Light／Dark。
+function reconcileTheme(settings) {
+  const gameTheme = settings.ui_theme === 'light' ? 'light' : 'dark';
+  if (remembered('theme') !== 'system' || resolvedTheme() !== gameTheme) remember('theme', gameTheme);
+}
+
 export function applyTheme() {
-  const pick = localStorage.getItem('theme') || 'dark';
-  const light = pick === 'light' || (pick === 'system' && matchMedia('(prefers-color-scheme: light)').matches);
-  document.documentElement.dataset.theme = light ? 'light' : 'dark';
+  const resolved = resolvedTheme();
+  document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.layout = launcherLayout();
+  if (S.ready && S.settings && S.settings.ui_theme !== resolved) {
+    const previous = S.settings.ui_theme;
+    return saveSettings({ ui_theme: resolved }).then((saved) => {
+      if (saved === false) set({ settings: { ...S.settings, ui_theme: previous } });
+      return saved;
+    });
+  }
+  return Promise.resolve();
 }
 
 export async function loadContent() {
@@ -77,14 +94,32 @@ export async function loadContent() {
   fixChoice();
   loadLines();
   loadSituations();
+  loadVehicles();
+  loadProfiles();
+}
+
+let vehiclesBusy = false;
+let vehiclesAgain = false;
+function loadVehicles() {
+  if (vehiclesBusy) {
+    vehiclesAgain = true;
+    return;
+  }
+  vehiclesBusy = true;
   call('vehicles')
     .then((vehicles) => {
       set({ vehicles, vehiclesProgress: null });
       fixChoice();
       updateHof();
     })
-    .catch((e) => set({ vehicles: [], errors: { ...S.errors, vehicles: e.message } }));
-  loadProfiles();
+    .catch((e) => set({ vehicles: [], errors: { ...S.errors, vehicles: e.message } }))
+    .finally(() => {
+      vehiclesBusy = false;
+      if (vehiclesAgain) {
+        vehiclesAgain = false;
+        loadVehicles();
+      }
+    });
 }
 
 export const weatherOfItsOwn = (w) => /^(cycle$|tomorrow$|metar:|custom:)/i.test(w || '');
@@ -97,7 +132,7 @@ export const weatherName = (w, list) =>
   : list?.find((x) => x.file === w)?.name || t('Natural weather');
 
 /** A remembered map or bus that is not installed any more gives way to the first one. */
-function fixChoice() {
+export function fixChoice() {
   const c = { ...S.choice };
   let mapChanged = false;
   if (S.maps?.length && !S.maps.some((m) => m.file === c.map)) {
@@ -105,10 +140,11 @@ function fixChoice() {
     c.entry = -1;
     mapChanged = true;
   }
-  if (S.vehicles?.length && !S.vehicles.some((v) => v.file === c.bus)) {
-    c.bus = S.vehicles[0].file;
+  const available = selectableVehicles(c);
+  if (available.length && !available.some((v) => busFile(v.file) === busFile(c.bus))) {
+    c.bus = available[0].file;
     c.paint = '';
-    c.number = randomFleetNumber(S.vehicles[0]);
+    c.number = available[0].server_only ? '' : randomFleetNumber(available[0]);
   }
   if (S.weather && c.weather && !weatherOfItsOwn(c.weather) && !S.weather.some((w) => w.file === c.weather)) c.weather = '';
   // (a date the player picked stays even outside the map's [years]; only a map that had
@@ -130,29 +166,99 @@ export function serverBuses(c = S.choice) {
   return c?.lan_mode === 'join' && c.lan_server?.vehicles?.length ? new Set(c.lan_server.vehicles.map(busFile)) : null;
 }
 
-export function allowedBus(c = S.choice) {
-  const allowed = serverBuses(c);
-  if (!allowed || allowed.has(busFile(c.bus))) return {};
-  const own = S.vehicles?.find((v) => allowed.has(busFile(v.file)));
-  return own ? { bus: own.file, paint: '', number: '', hof_manual: false } : {};
+/** A server's paint names for a bus, each once (whatever its case or spaces) and without
+ * the bus's own standard look, which the paint lists already offer as "Standard". */
+function offeredPaints(names, standard = '') {
+  const seen = new Set([String(standard || '').trim().toLowerCase()].filter(Boolean));
+  return (names || []).filter((name) => {
+    const key = String(name || '').trim().toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-export const noServerBus = () => {
-  const allowed = serverBuses();
-  return !!allowed && !!S.vehicles && !S.vehicles.some((v) => allowed.has(busFile(v.file)));
-};
+/** Local buses are preferred; server-only entries are selectable after the server
+ * announces named paints. Actual bytes come through the verified session transfer. */
+export function selectableVehicles(c = S.choice) {
+  const allowed = serverBuses(c);
+  const local = (S.vehicles || []).filter((v) => !allowed || allowed.has(busFile(v.file)));
+  if (!allowed || c?.lan_server?.fleet_version !== 1) return local;
+  const byKey = new Map((c.lan_server.fleet || []).filter((f) => f?.bus && allowed.has(busFile(f.bus))).map((f) => [busFile(f.bus), f]));
+  // A configured server may list a .bus that it cannot load. Only the actual
+  // authenticated-package catalogue can be selected; never allow a local-only
+  // copy of a broken/non-advertised bus to bypass version verification.
+  const out = local.filter((v) => byKey.has(busFile(v.file))).map((v) => {
+    const offer = byKey.get(busFile(v.file));
+    return { ...v, local_paints: v.paints || [], paints: offeredPaints(offer.paints, v.default_paint), server_catalog: true };
+  });
+  const have = new Set(out.map((v) => busFile(v.file)));
+  for (const offer of byKey.values()) {
+    if (have.has(busFile(offer.bus))) continue;
+    const components = offer.bus.replace(/\\/g, '/').split('/');
+    const basename = (components.pop() || 'Bus').replace(/\.(bus|ovh)$/i, '').replace(/_/g, ' ');
+    const maker = (components[components.length - 1] || 'Server').replace(/_/g, ' ');
+    out.push({
+      name: basename, type_name: basename, manufacturer: maker, file: offer.bus,
+      folder: components.join('/'), description: 'Offered by the joined server; its verified version is downloaded for this session.',
+      default_paint: '', paints: offeredPaints(offer.paints), hofs: [], numbers: [], installed: false,
+      server_only: true, server_catalog: true, transport: ['bus'], missing_packs: [],
+    });
+  }
+  return out;
+}
+
+/** A server-only bus has no local preview. If a local bus exists, show only
+ * paints actually installed here; a server-only repaint remains a placeholder
+ * until the verified server content is mounted. The preview of a local model
+ * is not proof that its script/content version matches the server. */
+export function canPreviewBus(v, paint = '') {
+  if (!v || v.server_only) return false;
+  if (!v.server_catalog || !paint) return true;
+  return (v.local_paints || []).some((name) => name.toLowerCase() === paint.toLowerCase());
+}
+
+export function allowedBus(c = S.choice) {
+  const allowed = serverBuses(c);
+  if (!allowed) return {};
+  const offered = selectableVehicles(c);
+  const selected = offered.find((v) => busFile(v.file) === busFile(c.bus));
+  if (selected) {
+    // A server may have removed a repaint since the previous visit. Keep a
+    // still-offered paint, otherwise fall back to the bus's default look.
+    const names = selected.paints || [];
+    return c.paint && !names.some((p) => p.toLowerCase() === c.paint.toLowerCase())
+      ? { paint: '' } : {};
+  }
+  // The path can still be in vehicles but no longer have a loadable LISTBUS
+  // catalogue entry. Never leave such a stale bus selected if another works.
+  const first = offered[0];
+  return first ? { bus: first.file, paint: '', number: '', hof_manual: false } : {};
+}
+
+export const noServerBus = () => !!serverBuses() && !!S.vehicles && selectableVehicles().length === 0;
 
 export const serverJoined = (answer) => ({
-  lan_server: { asked: !!answer, name: answer?.name || '', time: answer?.time || '', weather: answer?.weather || '', vehicles: answer?.vehicles || [] },
+  lan_server: {
+    asked: !!answer, name: answer?.name || '', time: answer?.time || '',
+    weather: answer?.weather || '', vehicles: answer?.vehicles || [],
+    fleet_version: Number(answer?.fleet_version) || 0,
+    fleet: Array.isArray(answer?.fleet) ? answer.fleet : [],
+  },
 });
 
-export async function askJoined() {
+/** Refresh once when opening the picker: saved server status can predate the
+ * fleet catalogue, even when the game server is now running the latest build. */
+export async function askJoined({ refresh = false } = {}) {
   const c = S.choice;
-  if (c?.lan_mode !== 'join' || c.lan_server?.asked) return;
-  const r = await call('server_query', { address: c.lan_addr.trim() }).catch(() => null);
-  if (!r || S.choice.lan_mode !== 'join' || S.choice.lan_addr !== c.lan_addr) return;
+  if (c?.lan_mode !== 'join' || (!refresh && c.lan_server?.asked)) return c?.lan_server || null;
+  const address = c.lan_addr?.trim();
+  if (!address) return null;
+  const r = await call('server_query', { address }).catch(() => null);
+  if (!r || S.choice.lan_mode !== 'join' || S.choice.lan_addr?.trim() !== address) return null;
   choose({ ...serverJoined({ ...r, name: c.lan_server?.name || r.name }), lan_map: c.lan_map || r.map || '' });
   choose(allowedBus());
+  return r;
 }
 
 /** A bus as people call it (its [friendlyname]), from its file: never "MAN_SD77.bus". */
@@ -169,10 +275,28 @@ export function mapName(file) {
   return (file || '').replace(/\\/g, '/').split('/').filter(Boolean).slice(-2, -1)[0] || file;
 }
 
+/** Transport modes (bus, tram, railway, metro, trolleybus). A map that names none takes every
+ * vehicle; otherwise the vehicle must share a mode with it. Mirrors `transport_refusal` of the
+ * launcher core, so the pickers can say why before the game does. */
+export const MODES = ['bus', 'tram', 'railway', 'metro', 'trolleybus'];
+export const modeLabel = (m) => t({ bus: 'Bus', tram: 'Tram', railway: 'Railway', metro: 'Metro', trolleybus: 'Trolleybus' }[m] || m);
+export function transportRefusal(map, vehicle) {
+  const a = map?.transport || [];
+  const b = vehicle?.transport || [];
+  if (!a.length || a.some((m) => b.includes(m))) return null;
+  return t('This map is made for {maps} only; the vehicle counts as {vehicle}.', { maps: a.map(modeLabel).join(', '), vehicle: b.length ? b.map(modeLabel).join(', ') : t('nothing known') });
+}
+/** Modes worth showing as a tag: everything but a plain bus, whose tag would be noise on the
+ * thousands of stock buses. */
+export const shownModes = (x) => (x?.transport || []).filter((m) => m !== 'bus' || (x.transport.length > 1));
+
 export const curMap = () => S.maps?.find((m) => m.file === S.choice?.map);
-export const curBus = () => S.vehicles?.find((v) => v.file === S.choice?.bus);
+export const curBus = () => selectableVehicles().find((v) => busFile(v.file) === busFile(S.choice?.bus));
 export const curLine = () => S.lines.list?.find((l) => l.name === S.choice?.line);
-export const curTour = () => curLine()?.tours.find((x) => x.number === S.choice?.tour);
+// Old saved choices use the displayed number; new choices identify the variant.
+export const tourId = (tour) => tour?.id ?? tour?.number;
+export const resolveTour = (line, selection) => line?.tours.find((x) => tourId(x) === selection) || line?.tours.find((x) => x.number === selection && x.runs) || line?.tours.find((x) => x.number === selection);
+export const curTour = () => resolveTour(curLine(), S.choice?.tour);
 export const realTime = () => !!S.settings?.use_real_time;
 export const realDate = () => !!S.settings?.use_real_date;
 
@@ -181,7 +305,7 @@ export const realDate = () => !!S.settings?.use_real_date;
  * 28th where that year has none. Inside the span, or not a date: kept. The launcher core
  * fits the game's date the same way (`fit_date_to_years`). */
 export function fitDateToMap(date, file) {
-  const span = S.maps?.find((m) => m.file === file)?.year_span;
+  const span = !(S.settings?.use_real_date && S.settings?.use_real_year) && S.maps?.find((m) => m.file === file)?.year_span;
   const parts = /^(\d+)-(\d+)-(\d+)$/.exec((date || '').trim());
   if (!span || !parts) return date;
   const [, y, mm, dd] = parts;
@@ -204,9 +328,10 @@ function clockPatch(c, st) {
   }
   if (st?.use_real_date) {
     const year = st.use_real_year ? now.getFullYear() : parseInt(c.date, 10) || now.getFullYear();
-    // (the computer's date is fitted to the map's [years]; a date the player chose is kept,
-    // see `choose`)
-    const d = fitDateToMap(`${String(year).padStart(4, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`, c.map);
+    // (today's day in the duty's year as it is: Omsi.exe's [useActDate] leaves the year
+    // alone, 0x708780, and fitted to the map's [years] a chosen 2021 went back to 2018 and
+    // that year's chrono scenarios were never reached, #3283)
+    const d = `${String(year).padStart(4, '0')}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     if (c.date !== d) patch.date = d;
   }
   return patch;
@@ -237,6 +362,8 @@ export function choose(patch) {
   }
   // (another bus does not carry on with the depot bus's plate)
   if (c.bus !== before.bus && !('plate' in patch) && depotBusOf(before)) c.plate = '';
+  // (nor with the variables picked for it: its onboard computer is its own)
+  if (c.bus !== before.bus && !('setvars' in patch)) c.setvars = {};
   set({ choice: c });
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => call('choice_save', { choice: S.choice }).catch(() => {}), 400);
@@ -260,14 +387,14 @@ export async function loadLines() {
     set({ lines: { key, list, loading: false, error: null } });
     // a line or tour that is not there on this date gives way to the first one
     const line = list.find((l) => l.name === S.choice.line) || list.find((l) => l.user_allowed && l.tours.length) || null;
-    const tour = line?.tours.find((x) => x.number === S.choice.tour) || line?.tours.find((x) => x.runs) || line?.tours[0] || null;
-    if (line?.name !== S.choice.line || tour?.number !== S.choice.tour) choose({ line: line?.name ?? null, tour: tour?.number ?? null });
+    const tour = resolveTour(line, S.choice.tour) || line?.tours.find((x) => x.runs) || line?.tours[0] || null;
+    if (line?.name !== S.choice.line || tourId(tour) !== S.choice.tour) choose({ line: line?.name ?? null, tour: tourId(tour) ?? null });
   } catch (e) {
     if (S.lines.key === key) set({ lines: { key, list: [], loading: false, error: e.message } });
   }
 }
 
-async function updateHof() {
+export async function updateHof() {
   const c = S.choice;
   const hof = await call('default_hof', { map: curMap() || null, bus: curBus() || null, date: c.date, line: c.free ? null : c.line }).catch(() => '');
   set({ hof });
@@ -329,12 +456,51 @@ export async function loadSituations() {
 /** Page data kept between visits: answered at once from what was read last, read again
  * behind it (`fresh` = the command's answer is set into `S.cache[key]`). */
 export function cached(key, cmd, args) {
+  const had = S.cache[key];
+  const p = reread(key, cmd, args).catch(() => null);
+  return had !== undefined ? Promise.resolve(had) : p;
+}
+
+const asked = {};
+const latest = {};
+
+/** Rejects on a failed read: a failed read confirms no install, switch or delete (#4016, #4017). */
+export function reread(key, cmd, args) {
+  const n = (asked[key] = (asked[key] || 0) + 1);
   const before = S.cache[key];
+  if (!S.reading[key]) set({ reading: { ...S.reading, [key]: true } });
+  const keep = (v, error) => {
+    if (asked[key] !== n) return latest[key];
+    const last = S.cache[key];
+    const written = last !== before;
+    const kept = written || (error && last !== undefined && !last?.error);
+    set({
+      cache: { ...S.cache, [key]: kept ? last : error ? { error } : v },
+      reading: { ...S.reading, [key]: false },
+      readError: { ...S.readError, [key]: written ? null : error },
+    });
+    if (written) return last;
+    if (error) throw new Error(error);
+    return v;
+  };
   const p = call(cmd, args).then(
-    (v) => (S.cache[key] === before && set({ cache: { ...S.cache, [key]: v } }), v),
-    (e) => (S.cache[key] === before && set({ cache: { ...S.cache, [key]: { error: e.message } } }), null),
+    (v) => keep(v, null),
+    (e) => keep(null, e.message),
   );
-  return S.cache[key] !== undefined ? Promise.resolve(S.cache[key]) : p;
+  latest[key] = p;
+  return p;
+}
+
+export async function rereadUntil(key, cmd, args) {
+  for (let wait = 1000, told = false; ; wait = Math.min(wait * 2, 30000)) {
+    try {
+      return await reread(key, cmd, args);
+    } catch (e) {
+      if (!told) toast(t(e.message), 'error');
+      told = true;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
 }
 
 /** What the pages show, read ahead while the launcher starts. */
@@ -361,8 +527,10 @@ export function reloadSettings() {
     const now = await call('settings_get').catch(() => null);
     if (!now || mine !== settingsSeq) return;
     const before = S.settings?.language;
+    reconcileTheme(now);
     set({ settings: now });
     if (now.language !== before) await applyLanguage();
+    await applyTheme();
   });
   return settingsSaved;
 }
@@ -393,13 +561,15 @@ export async function saveSettings(patch, whole = false) {
   return true;
 }
 
-/** The trip of the tour picked to start with (its place), while the time is still its. */
+/** The trip of the tour picked to start with (its place), until another line or tour is picked.
+ *  The start time is free to move: the player can come a few minutes before the bus leaves
+ *  (#4334), and the game still starts the whole tour at this trip. */
 export function pickedTrip() {
   const c = S.choice;
   const st = c.start_trip;
   if (!st || c.free) return null;
-  const [line, tour, index, time] = st;
-  return line === c.line && tour === c.tour && (time === c.time || realTime()) ? index : null;
+  const [line, tour, index] = st;
+  return line === c.line && tour === c.tour ? index : null;
 }
 
 /** What the game is started with. */
@@ -409,6 +579,8 @@ export async function duty(extra = {}) {
   const trip = pickedTrip();
   const ask = () => Promise.race([call('server_query', { address: c.lan_addr.trim() }).catch(() => null), new Promise((r) => setTimeout(r, 3000))]);
   const joined = c.lan_mode === 'join' && !extra.tutorial && !extra.situation ? c.lan_map || (await ask())?.map : '';
+  // (the variables picked for the bus; an empty one means the paint's own value)
+  const setvars = Object.fromEntries(Object.entries(c.setvars || {}).filter(([, v]) => String(v ?? '').trim() !== ''));
   const hostMap = (joined || '').trim().replace(/\\/g, '/');
   const installed = S.maps?.find((m) => m.file.toLowerCase() === hostMap.toLowerCase())?.file;
   return {
@@ -417,10 +589,11 @@ export async function duty(extra = {}) {
     paint: c.paint || null,
     plate: c.plate?.trim() || null,
     number: c.number?.trim() || null,
+    setvars: Object.keys(setvars).length ? setvars : null,
     hof: dutyHof() || null,
     entry: c.entry,
     line: c.free ? null : c.line,
-    tour: c.free ? null : c.tour,
+    tour: c.free ? null : curTour()?.number ?? null,
     trip: trip != null ? String(trip) : null,
     whole_tour: trip != null,
     time: hhmm(c.time),
@@ -430,11 +603,13 @@ export async function duty(extra = {}) {
     passengers: c.passengers,
     schedule: c.schedule,
     autostart: c.autostart,
+    comfortable_cabin_on_start: c.comfortable_cabin_on_start,
     on_foot: c.on_foot,
     profile: S.config?.profile || null,
     lan: c.lan_mode === 'host' ? 'host' : c.lan_mode === 'join' ? `join:${c.lan_addr.trim()}` : 'off',
     lan_name: null,
     lan_ws_fallback: c.lan_mode === 'join' ? c.lan_ws_fallback || null : null,
+    session_buses: c.lan_mode === 'host' ? c.session_buses?.trim() || null : null,
     season: seasonWord || null,
     tutorial: null,
     situation: null,
@@ -443,17 +618,40 @@ export async function duty(extra = {}) {
   };
 }
 
+/** A dedicated server's published fleet entry needs explicit consent before launch. */
+export function serverFleetSelection(c = S.choice) {
+  const allowed = serverBuses(c);
+  return !!allowed?.has(busFile(c.bus)) && c.lan_server?.fleet_version === 1
+    && (c.lan_server.fleet || []).some((offer) => busFile(offer.bus) === busFile(c.bus));
+}
+
 export async function start(extra) {
   try {
-    const d = await duty(extra);
+    const approved = extra?.__fleetApproved === true;
+    // UI-only consent: do not serialize this ephemeral flag into the launch duty.
+    const { __fleetApproved: _consent, ...dutyExtra } = extra || {};
+    const d = await duty(dutyExtra);
+    if (serverBuses() && S.choice?.lan_server?.fleet_version === 1 && !serverFleetSelection()) {
+      // Only the new authoritative catalogue requires a verified LISTBUS offer.
+      // Older player-hosted and dedicated sessions still use their original
+      // map-only LIST protocol and must remain joinable with local vehicles.
+      // A v1 catalogue with an unreadable/removed bus must fail closed.
+      toast(t('The server has not announced a downloadable version of this bus. Choose another bus or contact the server owner.'), 'error');
+      return null;
+    }
+    if (serverFleetSelection() && !approved) {
+      toast(t('Confirm the server download before joining.'), 'error');
+      return null;
+    }
+    d.allow_server_fleet = approved && serverFleetSelection();
     const r = await call('launch', { duty: d });
     set({ gameStarted: true });
-    if (d.lan !== 'off' && !d.tutorial) set({ page: 'games' });
+    if (d.lan !== 'off' && d.lan !== 'host' && !d.tutorial) set({ page: 'games' });
     toast(r.others ? t('The game is starting ({n} already running)', { n: r.others }) : t('The game is starting…'), 'ok');
     pollNow();
     return r;
   } catch (e) {
-    toast(e.message, 'error');
+    toast(t(e.message), 'error');
     return null;
   }
 }
@@ -478,7 +676,7 @@ export async function installMod(path) {
     toast(t('Installing {name}…', { name: path.split(/[\\/]/).pop() }));
     pollNow();
   } catch (e) {
-    toast(e.message, 'error');
+    toast(t(e.message), 'error');
   }
 }
 
@@ -499,7 +697,10 @@ export async function pollNow() {
     }
     if (changed || finished.length) {
       loadContent();
-      cached('mods', 'mods_status');
+      // (the read takes seconds on a big content folder, #4016)
+      const done = finished.filter((j) => j.state === 'done').map((j) => j.id);
+      if (done.length) set({ settling: [...S.settling, ...done] });
+      rereadUntil('mods', 'mods_status').then(() => done.length && set({ settling: S.settling.filter((id) => !done.includes(id)) }));
     }
   } catch {
     /* the next look */

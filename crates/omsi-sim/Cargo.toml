@@ -18,6 +18,7 @@ omsi-map = { path = "../omsi-map" }
 omsi-timetable = { path = "../omsi-timetable" }
 omsi-world = { path = "../omsi-world" }
 omsi-trolley = { path = "../omsi-trolley" }
+omsi-transit = { path = "../omsi-transit" }
 glam.workspace = true
 log.workspace = true
 anyhow.workspace = true
@@ -30,3 +31,4 @@ arc-swap.workspace = true
 # (the tests and examples read pictures with the game's decoder, see `image_decode`)
 omsi-texture = { path = "../omsi-texture" }
 omsi-audio = { path = "../omsi-audio" }
+zip.workspace = true
