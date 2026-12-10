@@ -26,14 +26,26 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          # the whole history: the base step looks for an openOMSI merge among the PR's commits
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
       # HEAD is the PR merged into today's main, base.sha can be days older and would count main's own growth.
+      # A PR that brings openOMSI ("Merge openOMSI ..." on its own line of commits, not yet in main) is checked
+      # from that merge on: openOMSI's code was checked upstream, and counted against main every file it
+      # touched - thousands of commits - came out as new (unformatted files, sizes, missing translations,
+      # omsi-app's growth). Formatting or splitting it here would conflict with every later sync.
       - name: Base commit
-        run: echo "BASE=$(git rev-parse HEAD^1)" >> "$GITHUB_ENV"
+        run: |
+          base=$(git rev-parse HEAD^1)
+          sync=$(git rev-list --first-parent --merges --grep='^Merge openOMSI' -1 HEAD^2 ^HEAD^1)
+          if [ -n "$sync" ]; then
+            echo "::notice::openOMSI sync: the files are checked from $(git log -1 --format='%h %s' "$sync") on"
+            base=$sync
+          fi
+          echo "BASE=$base" >> "$GITHUB_ENV"
 
       - name: No large files
         run: |
